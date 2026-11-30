@@ -45,8 +45,8 @@ discovery) для группы API вида узла, `GET /apis/{group}/{versio
   `d8 snapshot restore`.
 - **Протокол передачи байтов тома.** На этой странице описано создание DataExport или DataImport и отслеживание их
   состояния. HTTP-эндпоинты, режимы передачи, вызов `finished` и поля статуса с адресом относятся к модулю
-  [`storage-foundation`](/modules/storage-foundation/) и описаны [в разделе «Экспорт и импорт содержимого томов по
-  HTTP»](/modules/storage-foundation/usage.html#экспорт-и-импорт-данных-томов).
+  [`storage-foundation`](/modules/storage-foundation/) и описаны [в разделе «HTTP API экспорта и
+  импорта»](/modules/storage-foundation/advanced_usage.html#http-api-экспорта-и-импорта).
 - **Содержимое узлов, добавленных другими модулями.** Поддерево, созданное другим модулем Deckhouse Platform, например
   виртуальные машины и их диски, обходится, скачивается и загружается через группу эндпоинтов его типа, как описано
   [в разделе «Структура снимка и API узлов»](#структура-снимка-и-api-узлов) и [в разделе «Узлы видов, заранее
@@ -496,7 +496,7 @@ spec:
 ```
 
 Адреса экспорта, режим публикации для доступа извне кластера и проверка сертификата описаны [в разделе
-«Экспорт и импорт содержимого томов по HTTP»](/modules/storage-foundation/usage.html#экспорт-и-импорт-данных-томов)
+«Аутентификация HTTP-клиента»](/modules/storage-foundation/advanced_usage.html#аутентификация-http-клиента)
 документации модуля `storage-foundation`.
 
 Сохраните размер, режим и StorageClass тома из полей `status.data.size`, `status.data.volumeMode` и
@@ -888,7 +888,7 @@ spec:
    завершает импорт.
    Дождитесь, пока `DataImport.status.phase` станет `Completed`, затем проверьте корневой Snapshot.
    Подробности HTTP-загрузки, TTL и обработки ошибок приведены
-   [в разделе «Экспорт и импорт содержимого томов по HTTP»](/modules/storage-foundation/usage.html#экспорт-и-импорт-данных-томов).
+   [в разделе «HTTP API: импорт данных»](/modules/storage-foundation/advanced_usage.html#http-api-импорт-данных).
 
 1. Дождитесь `Ready=True` с причиной `Completed` у корневого Snapshot. Перед проверочным скачиванием проверьте
    готовность каждого узла и полный ожидаемый `status.data`, как описано
@@ -1035,8 +1035,7 @@ Snapshot. Дочерние узлы, включая VolumeSnapshot, обраба
 Ниже перечислены ответы эндпоинтов узлов: `manifests-download`, `manifests-and-children-refs-upload` и
 `manifests-with-data-restoration`. Создание снимка и чтение его статуса выполняются по общим правилам API-сервера
 Kubernetes. Данные томов передаются через HTTP-сервер модуля `storage-foundation`, и его коды ответов описаны [в разделе
-«Экспорт и импорт содержимого томов по HTTP»](/modules/storage-foundation/usage.html#экспорт-и-импорт-данных-томов)
-документации этого модуля.
+«Коды ответов»](/modules/storage-foundation/advanced_usage.html#коды-ответов) документации этого модуля.
 
 | Код | Когда возвращается | Что делать |
 |---|---|---|

@@ -46,7 +46,7 @@ The following is not part of the integration:
 - **The protocol for transferring volume bytes.** This page describes creating a DataExport or DataImport and tracking
   their state. The HTTP endpoints, the transfer modes, the `finished` call and the status fields with the address belong
   to the [`storage-foundation`](/modules/storage-foundation/) module and are described in
-  [Exporting and importing volume data over HTTP](/modules/storage-foundation/usage.html#exporting-and-importing-volume-data).
+  [Export and import HTTP API](/modules/storage-foundation/advanced_usage.html#export-and-import-http-api).
 - **The contents of nodes contributed by other modules.** A subtree created by another Deckhouse Platform module, for
   example virtual machines and their disks, is traversed, downloaded and loaded through the endpoint group of its kind,
   as described in [Snapshot tree and node API](#snapshot-tree-and-node-api) and [Nodes of kinds not known in
@@ -498,9 +498,8 @@ spec:
 ```
 
 The export addresses, the publication mode for access from outside the cluster and certificate validation are described
-in
-[Exporting and importing volume data over HTTP](/modules/storage-foundation/usage.html#exporting-and-importing-volume-data)
-in the `storage-foundation` module documentation.
+in [HTTP client authentication](/modules/storage-foundation/advanced_usage.html#http-client-authentication) in the
+`storage-foundation` module documentation.
 
 Save the volume size, mode and StorageClass from the node's `status.data.size`, `status.data.volumeMode` and
 `status.data.storageClassName` fields: you will need them when loading the backup. The rules for determining the size
@@ -896,7 +895,7 @@ supplied by the external system and does not capture the live namespace.
    itself complete the import.
    Wait until `DataImport.status.phase` becomes `Completed`, then check the root Snapshot.
    The details of the HTTP upload, TTL and error handling are given in
-   [Exporting and importing volume data over HTTP](/modules/storage-foundation/usage.html#exporting-and-importing-volume-data).
+   [HTTP API: data import](/modules/storage-foundation/advanced_usage.html#http-api-data-import).
 
 1. Wait until the root Snapshot reaches `Ready=True` with reason `Completed`. Before verification by downloading,
    check every node's readiness and complete expected `status.data` as described in
@@ -1046,8 +1045,8 @@ The responses of the node endpoints `manifests-download`, `manifests-and-childre
 `manifests-with-data-restoration` are listed below. Creating a snapshot and reading its status follow the general rules
 of the Kubernetes API server. Volume data is transferred through the HTTP server of the `storage-foundation` module, and
 its response codes are described in
-[Exporting and importing volume data over HTTP](/modules/storage-foundation/usage.html#exporting-and-importing-volume-data)
-in that module's documentation.
+[HTTP response codes](/modules/storage-foundation/advanced_usage.html#http-response-codes) in that module's
+documentation.
 
 | Code | When it is returned | What to do |
 |---|---|---|
