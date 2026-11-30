@@ -3,8 +3,8 @@ stage: "General Availability"
 subsystems:
   - storage
 descriptions:
-  en: "Creates and restores snapshots of Kubernetes resource state."
-  ru: "Создаёт и восстанавливает снимки состояния ресурсов Kubernetes."
+  en: "Creates and restores snapshots of Kubernetes resource state. Part of the Unified snapshots solution."
+  ru: "Создаёт и восстанавливает снимки состояния ресурсов Kubernetes. Часть решения Unified snapshots."
 requirements:
   deckhouse: ">= 1.76.9"
 namespace: d8-state-snapshotter

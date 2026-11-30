@@ -31,10 +31,12 @@ breaking:
 # breaking: []
 # upgrade_notes: []
 # known_issues: []
-# docs: []
 # dependencies:
 #   - name: component
 #     from: "1.0"
 #     to: "1.1"
 #     changelog_url: "https://..."
 #     notes: "..."
+
+docs:
+  - "The module overview has a Unified snapshots section with a permanent `#unified-snapshots` anchor: what the solution built on the `state-snapshotter` and `storage-foundation` modules is, which module does what, how an external backup system works with it through the Kubernetes API, and what a snapshot contains. The page gets search keywords and links to `storage-foundation`, the backup integration and the user guide, and the module description in the modules list names the solution."

@@ -17,7 +17,6 @@ improvements:
 # breaking: []
 # upgrade_notes: []
 # known_issues: []
-# docs: []
 # dependencies:
 #   - name: component
 #     from: "1.0"
@@ -39,3 +38,6 @@ security:
 
 breaking:
   - "`manager` пространства имён в RBACv2, а в DKP ниже 1.78 — субъект с use-ролью `manager`, больше не может скачивать манифесты снимков (`manifests-download`), поэтому `d8 snapshot download` и средства резервного копирования с этим уровнем получат `Forbidden`: выдайте уровень `admin` пространства имён или привяжите `d8:namespace-capability:state-snapshotter:download_snapshots` (в DKP ниже 1.78 — `d8:use:capability:module:state-snapshotter:download_snapshots`). Поскольку `update` и `patch` на `Snapshot` не выдаются ни одному пользовательскому уровню, снять финализатор с зависшего `Snapshot` теперь может только `SuperAdmin`."
+
+docs:
+  - "В описании модуля появился раздел Unified snapshots (универсальные снимки) с постоянным якорем `#unified-snapshots`: что представляет собой решение на базе модулей `state-snapshotter` и `storage-foundation`, какой модуль за что отвечает, как внешняя система резервного копирования работает с ним через API Kubernetes и что входит в снимок. У страницы появились ключевые слова для поиска и ссылки на `storage-foundation`, интеграцию с системами резервного копирования и руководство пользователя, а описание модуля в списке модулей называет решение."
