@@ -1,9 +1,10 @@
 module github.com/deckhouse/state-snapshotter/hooks/go
 
 go 1.27.4
+
 require (
 	github.com/deckhouse/state-snapshotter/api v0.0.0
-	github.com/deckhouse/deckhouse/pkg/log v0.2.0
+	github.com/deckhouse/deckhouse/pkg/log v0.3.0
 	github.com/deckhouse/module-sdk v0.13.1
 	k8s.io/api v0.35.8
 	k8s.io/apimachinery v0.35.8
