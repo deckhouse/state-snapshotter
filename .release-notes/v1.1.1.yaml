@@ -1,0 +1,9 @@
+date: "2026-12-03"
+
+summary: "The backup integration guide links to the exact sections of the storage-foundation documentation it relies on."
+
+highlights:
+  - "The backup integration guide points to the sections of the storage-foundation documentation on the export and import HTTP API, client authentication, data import and response codes."
+
+docs:
+  - "The backup integration guide links to the sections of the storage-foundation documentation on the export and import HTTP API, HTTP client authentication, data import over HTTP and HTTP response codes, instead of the general section on exporting and importing volume data."
