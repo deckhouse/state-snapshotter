@@ -153,6 +153,7 @@ func AddCustomSnapshotDefinitionControllerToManager(
 		return err
 	}
 	rec.RESTMapper = mgr.GetRESTMapper()
+	rec.CRDReader = mgr.GetAPIReader()
 	rec.UnifiedRuntimeSync = unifiedRuntimeSync
 	rec.GraphRegistryRefresh = graphRegistryRefresh
 	return rec.SetupWithManager(mgr)

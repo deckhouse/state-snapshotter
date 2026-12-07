@@ -20,6 +20,7 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	extv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -28,10 +29,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/deckhouse/sds-common-lib/logger"
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
@@ -79,6 +83,7 @@ type CustomSnapshotDefinitionReconciler struct {
 	RESTMapper meta.RESTMapper
 	Logger     logger.Logger
 	Config     *config.Options
+	CRDReader  client.Reader
 
 	// UnifiedRuntimeSync runs after a successful full CSD reconcile. Production wiring always provides it;
 	// nil remains valid for focused unit tests.
@@ -247,8 +252,12 @@ func (r *CustomSnapshotDefinitionReconciler) validateSnapshotStatusContract(ctx 
 		return nil
 	}
 	crdName := rm.Resource.Resource + "." + rm.Resource.Group
+	crdReader := r.CRDReader
+	if crdReader == nil {
+		crdReader = r.Client
+	}
 	crd := &extv1.CustomResourceDefinition{}
-	if err := r.Client.Get(ctx, client.ObjectKey{Name: crdName}, crd); err != nil {
+	if err := crdReader.Get(ctx, client.ObjectKey{Name: crdName}, crd); err != nil {
 		if errors.IsNotFound(err) {
 			return fmt.Errorf("%w: no CustomResourceDefinition %q serves %s", errSnapshotKindNotCustomResource, crdName, snapGVK.String())
 		}
@@ -501,8 +510,37 @@ func csdConditionFieldsEqual(x, y metav1.Condition) bool {
 	return x.Status == y.Status && x.Reason == y.Reason && x.Message == y.Message && x.ObservedGeneration == y.ObservedGeneration
 }
 
+func (r *CustomSnapshotDefinitionReconciler) requestsForCRD(ctx context.Context, obj client.Object) []reconcile.Request {
+	_, group, found := strings.Cut(obj.GetName(), ".")
+	if !found || group == "" {
+		return nil
+	}
+	var list storagev1alpha1.CustomSnapshotDefinitionList
+	if err := r.Client.List(ctx, &list); err != nil {
+		r.Logger.Warn("list CSDs for CustomResourceDefinition event failed", slog.String("crd", obj.GetName()), logger.Err(err))
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		d := &list.Items[i]
+		if apiVersionGroup(d.Spec.APIVersion) == group || apiVersionGroup(d.Spec.Source.APIVersion) == group {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: d.Name}})
+		}
+	}
+	return requests
+}
+
+func apiVersionGroup(apiVersion string) string {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return ""
+	}
+	return gv.Group
+}
+
 func (r *CustomSnapshotDefinitionReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&storagev1alpha1.CustomSnapshotDefinition{}).
+		WatchesMetadata(&extv1.CustomResourceDefinition{}, handler.EnqueueRequestsFromMapFunc(r.requestsForCRD)).
 		Complete(r)
 }
