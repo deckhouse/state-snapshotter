@@ -3,7 +3,7 @@ module github.com/deckhouse/state-snapshotter/api
 go 1.26.0
 
 require (
-	k8s.io/apimachinery v0.30.2
+	k8s.io/apimachinery v0.30.14
 	sigs.k8s.io/yaml v1.3.0
 )
 
