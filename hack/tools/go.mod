@@ -16,7 +16,7 @@
 // crds/ in the same commit, which is exactly where it should be reviewed.
 module state-snapshotter-codegen-tools
 
-go 1.27.4
+go 1.27.5
 
 tool (
 	github.com/deckhouse/deckhouse/pkg/crd-enricher/cmd/crd-enricher
