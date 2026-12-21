@@ -430,6 +430,7 @@ var rbacSchemes = []rbacScheme{schemeNew, schemeLegacy}
 const (
 	rbacGateNewScheme    = `{{- if eq (include "state-snapshotter.rbacv2_new_scheme" .) "true" }}`
 	rbacGateLegacyScheme = `{{- if ne (include "state-snapshotter.rbacv2_new_scheme" .) "true" }}`
+	rbacGateModuleV2     = `{{- if (.Values.global).moduleV2Enabled }}`
 	rbacGateElse         = `{{- else }}`
 	rbacGateEnd          = `{{- end }}`
 )
@@ -1373,44 +1374,59 @@ func TestUserAuthzRolesGrantExactRules(t *testing.T) {
 
 func TestManageRolesGrantExactRules(t *testing.T) {
 	dir := filepath.Join(filepath.Clean("../../../../.."), "templates", "rbacv2", "manage")
-	want := map[rbacScheme]map[string][]string{
-		schemeNew: {
-			"d8:system-capability:state-snapshotter:view": {
-				"deckhouse.io/moduleconfigs[state-snapshotter]: get,list,watch",
-				"state-snapshotter.deckhouse.io/customsnapshotdefinitions: get,list,watch",
-				"state-snapshotter.deckhouse.io/manifestcheckpoints: get,list,watch",
-			},
-			"d8:system-capability:state-snapshotter:edit": {
-				"deckhouse.io/moduleconfigs[state-snapshotter]: create,delete,patch,update",
-			},
-		},
-		schemeLegacy: {
-			"d8:manage:permission:module:state-snapshotter:view": {
-				"state-snapshotter.deckhouse.io/customsnapshotdefinitions: get,list,watch",
-				"state-snapshotter.deckhouse.io/manifestcheckpoints: get,list,watch",
-			},
-		},
-	}
-
 	files := templateYAMLFiles(t, dir)
 	for _, scheme := range rbacSchemes {
-		seen := map[string]bool{}
-		for _, file := range files {
-			for _, role := range clusterRolesFromTemplate(t, file, scheme) {
-				exp, ok := want[scheme][role.Name]
-				if !ok {
-					t.Errorf("%s (%s): ClusterRole %q is not pinned here", file, scheme, role.Name)
-					continue
+		moduleV2Cases := []bool{false}
+		if scheme == schemeNew {
+			// Module v2 changes only the Deckhouse configuration resource. Keep both
+			// branches pinned; the RBAC model gate and the Module v2 gate are independent.
+			moduleV2Cases = []bool{false, true}
+		}
+		for _, moduleV2Enabled := range moduleV2Cases {
+			moduleResource := "moduleconfigs"
+			if moduleV2Enabled {
+				moduleResource = "modules"
+			}
+			want := map[string][]string{}
+			switch scheme {
+			case schemeNew:
+				want = map[string][]string{
+					"d8:system-capability:state-snapshotter:view": {
+						"deckhouse.io/" + moduleResource + "[state-snapshotter]: get,list,watch",
+						"state-snapshotter.deckhouse.io/customsnapshotdefinitions: get,list,watch",
+						"state-snapshotter.deckhouse.io/manifestcheckpoints: get,list,watch",
+					},
+					"d8:system-capability:state-snapshotter:edit": {
+						"deckhouse.io/" + moduleResource + "[state-snapshotter]: create,delete,patch,update",
+					},
 				}
-				seen[role.Name] = true
-				if got := namedGrantLines(role.Rules); !reflect.DeepEqual(got, exp) {
-					t.Errorf("%s (%s): ClusterRole %q grants\n  %s\nwant\n  %s", file, scheme, role.Name, strings.Join(got, "\n  "), strings.Join(exp, "\n  "))
+			case schemeLegacy:
+				want = map[string][]string{
+					"d8:manage:permission:module:state-snapshotter:view": {
+						"state-snapshotter.deckhouse.io/customsnapshotdefinitions: get,list,watch",
+						"state-snapshotter.deckhouse.io/manifestcheckpoints: get,list,watch",
+					},
 				}
 			}
-		}
-		for name := range want[scheme] {
-			if !seen[name] {
-				t.Errorf("%s (%s) holds no ClusterRole %q", dir, scheme, name)
+
+			seen := map[string]bool{}
+			for _, file := range files {
+				for _, role := range clusterRolesFromTemplate(t, file, scheme, moduleV2Enabled) {
+					exp, ok := want[role.Name]
+					if !ok {
+						t.Errorf("%s (%s, moduleV2Enabled=%t): ClusterRole %q is not pinned here", file, scheme, moduleV2Enabled, role.Name)
+						continue
+					}
+					seen[role.Name] = true
+					if got := namedGrantLines(role.Rules); !reflect.DeepEqual(got, exp) {
+						t.Errorf("%s (%s, moduleV2Enabled=%t): ClusterRole %q grants\n  %s\nwant\n  %s", file, scheme, moduleV2Enabled, role.Name, strings.Join(got, "\n  "), strings.Join(exp, "\n  "))
+					}
+				}
+			}
+			for name := range want {
+				if !seen[name] {
+					t.Errorf("%s (%s, moduleV2Enabled=%t) holds no ClusterRole %q", dir, scheme, moduleV2Enabled, name)
+				}
 			}
 		}
 	}
@@ -1600,21 +1616,25 @@ func rbacv2CompatDir(t *testing.T) string {
 }
 
 // templateBranch returns the text of an RBAC template that the chart renders in the given model. The
-// templates read by these guards are plain YAML behind one gate on the model, in one of three shapes:
+// templates read by these guards are plain YAML behind a model gate, in one of three shapes:
 //
 //	eq-gate, new object, else, legacy object, end — both models ship the role (what the migration script writes)
 //	eq-gate, new object, end                      — the new model only
 //	ne-gate, legacy object, end                   — the legacy model only
 //
-// Each gate line must be one of the exact lines above and the only Helm actions in the file. Anything
+// The only supported nested gate switches the state-snapshotter configuration resource.
+// The optional moduleV2Enabled argument selects modules; the default is moduleconfigs.
+//
+// Each gate line must be one of the exact lines above and the only Helm actions in the file.
+// Anything
 // else fails the read instead of being stripped: a Helm action this reader does not model can put a
 // label, a rule or a whole document into what the cluster gets, and a guard that dropped it would be
 // describing a file the chart does not render. A file with no gate fails too — it would ship the same
 // object into both models, and one of them then carries labels its platform does not read.
-func templateBranch(t *testing.T, path string, scheme rbacScheme) string {
+func templateBranch(t *testing.T, path string, scheme rbacScheme, moduleV2Enabled ...bool) string {
 	t.Helper()
 
-	branch, err := splitTemplateBranch(readTemplate(t, path), scheme)
+	branch, err := splitTemplateBranch(readTemplate(t, path), scheme, moduleV2Enabled...)
 	if err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
@@ -1623,7 +1643,17 @@ func templateBranch(t *testing.T, path string, scheme rbacScheme) string {
 
 // splitTemplateBranch is templateBranch over the text of a template, so the reader can be pinned
 // against planted shapes without a file or a failing test in between.
-func splitTemplateBranch(content string, scheme rbacScheme) (string, error) {
+func splitTemplateBranch(content string, scheme rbacScheme, moduleV2Enabled ...bool) (string, error) {
+	const moduleResourcePrefix = "  - deckhouse.io\n  resources:\n"
+	const moduleResourceSuffix = "  resourceNames:\n  - state-snapshotter\n"
+	moduleResourceGate := moduleResourcePrefix + "  " + rbacGateModuleV2 + "\n  - modules\n  " +
+		rbacGateElse + "\n  - moduleconfigs\n  " + rbacGateEnd + "\n" + moduleResourceSuffix
+	moduleResource := "moduleconfigs"
+	if len(moduleV2Enabled) > 0 && moduleV2Enabled[0] {
+		moduleResource = "modules"
+	}
+	content = strings.Replace(content, moduleResourceGate, moduleResourcePrefix+"  - "+moduleResource+"\n"+moduleResourceSuffix, 1)
+
 	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
 	var actions []int
 	for i, line := range lines {
@@ -1695,6 +1725,9 @@ func TestTemplateBranchReadsOnlyTheGateShapesItModels(t *testing.T) {
 		"a gate on something else":   "{{- if .Values.enabled }}\nkind: New\n" + rbacGateEnd + "\n",
 		"a document after the gate":  rbacGateNewScheme + "\nkind: New\n" + rbacGateEnd + "\n---\nkind: Both\n",
 		"an else behind the ne-gate": rbacGateLegacyScheme + "\nkind: Legacy\n" + rbacGateElse + "\nkind: New\n" + rbacGateEnd + "\n",
+		"an extra resource in the Module v2 branch": rbacGateNewScheme + "\nrules:\n- apiGroups:\n  - deckhouse.io\n  resources:\n  " +
+			rbacGateModuleV2 + "\n  - modules\n  - '*'\n  " + rbacGateElse + "\n  - moduleconfigs\n  " +
+			rbacGateEnd + "\n  resourceNames:\n  - state-snapshotter\n" + rbacGateEnd + "\n",
 	}
 	for name, body := range refusals {
 		for _, scheme := range rbacSchemes {
@@ -1713,11 +1746,11 @@ func TestTemplateBranchReadsOnlyTheGateShapesItModels(t *testing.T) {
 // they already pin — a ClusterRoleBinding handing a capability to every authenticated subject, say —
 // would otherwise pass through all of them unseen. Something else genuinely belonging here means
 // teaching these guards about it, not widening this parse.
-func clusterRolesFromTemplate(t *testing.T, path string, scheme rbacScheme) []rbacv1.ClusterRole {
+func clusterRolesFromTemplate(t *testing.T, path string, scheme rbacScheme, moduleV2Enabled ...bool) []rbacv1.ClusterRole {
 	t.Helper()
 
 	var roles []rbacv1.ClusterRole
-	for i, doc := range strings.Split(templateBranch(t, path, scheme), "\n---") {
+	for i, doc := range strings.Split(templateBranch(t, path, scheme, moduleV2Enabled...), "\n---") {
 		if strings.TrimSpace(doc) == "" {
 			continue
 		}
