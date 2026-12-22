@@ -16,6 +16,8 @@ git:
     stageDependencies:
       install:
         - '**/*'
+      beforeSetup: []
+      setup: []
     excludePaths:
       - images/{{ $.ImageName }}/werf.inc.yaml
       - images/webhooks/werf.inc.yaml
@@ -30,7 +32,7 @@ from: {{ index $.Images "builder/golang" }}
 final: false
 
 import:
-  - image: {{ .ModuleNamePrefix }}{{ .ImageName }}-src-artifact
+  - from: {{ .ModuleNamePrefix }}{{ .ImageName }}-src-artifact
     add: /src
     to: /src
     before: setup
@@ -42,6 +44,9 @@ secrets:
 - id: GOPROXY
   value: {{ .GOPROXY }}
 {{ include "secret for private go modules" . }}
+{{- if eq $.SVACE_ENABLED "true" }}
+{{ include "ssdlc.svace.secrets" . }}
+{{- end }}
 
 shell:
   setup:
@@ -61,7 +66,7 @@ image: {{ .ModuleNamePrefix }}{{ .ImageName }}
 from: {{ index $.Images "base/distroless" }}
 
 import:
-  - image: {{ .ModuleNamePrefix }}{{ .ImageName }}-golang-artifact
+  - from: {{ .ModuleNamePrefix }}{{ .ImageName }}-golang-artifact
     add: /{{ $.ImageName }}
     to: /{{ $.ImageName }}
     before: setup
@@ -73,10 +78,7 @@ imageSpec:
   config:
     entrypoint: ["/{{ $.ImageName }}"]
 
-{{- /*
-Attach an OpenVEX attestation to the state-snapshotter-controller image so trivy
-suppresses the unfixable golang.org/x/crypto/openpgp advisory (GO-2026-5932)
-reported against the controller binary. Predicate:
-/images/state-snapshotter-controller/known_vulnerabilities.vex (per the "vex mitigation" template).
-*/ -}}
-{{- include "vex mitigation" (list $ $.ImageName) }}
+# Attach an OpenVEX attestation to the state-snapshotter-controller image so trivy
+# suppresses the unfixable golang.org/x/crypto/openpgp advisory (GO-2026-5932)
+# reported against the controller binary.
+vex: images/{{ $.ImageName }}/known_vulnerabilities.vex
