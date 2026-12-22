@@ -4,13 +4,15 @@ date: "2026-xx-xx"
 summary: ""
 highlights: []
 
+breaking:
+  - "По умолчанию срок хранения данных после удаления `Snapshot` уменьшился с `720h` (30 дней) до `0s`, поэтому теперь данные удаляются сразу; этот срок задаётся в параметре `spec.settings.snapshotTtlAfterDelete` в `ModuleConfig` модуля `state-snapshotter`. Если вы ранее переопределили этот параметр, ваше значение останется без изменений. Чтобы данные сохранялись некоторое время после удаления `Snapshot`, задайте в этом параметре нужный срок. Для `Snapshot`, созданных до обновления, продолжит действовать прежний срок хранения."
+  - "Поле `spec.deletionPolicy` удалено из `Snapshot`. Теперь `snapshotTtlAfterDelete` действует на все новые снимки в режимах `Capture` и `Import`."
 
 # Необязательные разделы — пустые не оставлять, а удалять.
 # new_features: []
 # improvements: []
 # fixes: []
 # security: []
-# breaking: []
 # upgrade_notes: []
 # known_issues: []
 # docs: []

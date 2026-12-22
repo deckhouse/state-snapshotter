@@ -35,21 +35,9 @@ import (
 // watch is the primary wake-up; this only covers a missed event so the import does not stall.
 const importContentPollInterval = 2 * time.Second
 
-// reconcileImport holds an import-mode root Snapshot (spec.mode: Import) until the SnapshotContent that
-// backs it (materialized from the out-of-band uploaded payload) is created, bound, and Ready — it no longer
-// creates the content itself.
-//
-// Creator = generic binder (creator/main): the binder creates + binds the
-// import root SnapshotContent (owned by the root ObjectKeeper for unified TTL GC, deletionPolicy=Delete)
-// exactly as it does for the capture root, and the SnapshotContentController aggregator projects ALL of its
-// status — the manifest leg from the reconstructed ManifestCheckpoint (keyed to the Snapshot UID), the
-// content-graph edges from the uploaded child refs, and Ready. This orchestrator's sole remaining job for
-// import is the namespace-Snapshot-facing lifecycle: hold the non-terminal ImportPending state until the
-// binder binds, then mirror the bound content's Ready (single-aggregator, INV-COND4), exiting the hold.
-//
-// Import content uses deletionPolicy=Delete (capture uses Retain): an imported tree has no live source to
-// re-capture from, so deleting the import root must reclaim the materialized content+artifacts rather than
-// park them in the TTL bin.
+// reconcileImport keeps the root Snapshot in ImportPending until the binder binds its
+// SnapshotContent, then mirrors Ready from that content. The binder uses the retention
+// recorded in the root ObjectKeeper, just as it does for Capture.
 func (r *SnapshotReconciler) reconcileImport(ctx context.Context, nsSnap *storagev1alpha1.Snapshot) (ctrl.Result, error) {
 	// Not yet bound: the binder has not created + bound the root content yet (it may still be waiting for the
 	// root ObjectKeeper, or its watch has not fired). Hold in the non-terminal ImportPending state.

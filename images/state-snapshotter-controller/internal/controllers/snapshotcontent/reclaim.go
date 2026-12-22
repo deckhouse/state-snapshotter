@@ -33,12 +33,11 @@ import (
 // of a SnapshotContent that is being torn down. For the whole lifetime of a SnapshotContent its VSC is
 // pinned to deletionPolicy=Retain (so deleting the per-run VolumeSnapshot/VolumeCaptureRequest never
 // reclaims the snapshot); the ONLY place that reclaim is allowed is here, when the SnapshotContent itself
-// goes away. This is the unified teardown reclaim for BOTH import (content deletionPolicy=Delete, deleted
-// with the import root) and capture trees (content deletionPolicy=Retain, GC'd when the root ObjectKeeper
-// TTL fires): in both cases the content reaches its deletion handler and its VSC must be reclaimed rather
-// than orphaned. It flips each VSC Retain->Delete and deletes it, so the CSI external-snapshotter reclaims
-// the physical snapshot; removing our artifact-protect finalizer (caller / removeArtifactFinalizer) then
-// lets the deletion complete. Idempotent and best-effort: an already-deleting or gone VSC is skipped.
+// goes away. Capture and import trees both reclaim artifacts here, whether content deletion follows the
+// root's deletion or the root ObjectKeeper's TTL expiry. It flips each VSC Retain->Delete and deletes it,
+// so the CSI external-snapshotter reclaims the physical snapshot; removing our artifact-protect finalizer
+// (caller / removeArtifactFinalizer) then lets the deletion complete. Idempotent and best-effort:
+// an already-deleting or gone VSC is skipped.
 func (r *SnapshotContentController) reclaimDataArtifactsFromContentObj(ctx context.Context, contentObj *unstructured.Unstructured) error {
 	contentLike, err := snapshot.ExtractSnapshotContentLike(contentObj)
 	if err != nil {

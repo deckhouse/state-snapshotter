@@ -21,9 +21,9 @@ limitations under the License.
 // VolumeSnapshots, so this common controller is the sole binder for them.
 //
 // It is the generic-PVC twin of the domain data-leaf import branch in genericbinder: it materializes the
-// backing cluster-scoped SnapshotContent (deletionPolicy=Delete) from the uploaded ManifestCheckpoint and
-// the DataImport's produced VolumeSnapshotContent, transfers the VSC into the content (force Retain +
-// ownerRef), and writes the binding onto the VolumeSnapshot — both our extended status.boundSnapshotContentName
+// backing cluster-scoped SnapshotContent with the parent's deletion policy from the uploaded
+// ManifestCheckpoint and the DataImport's produced VolumeSnapshotContent, transfers the VSC into the content
+// (force Retain + ownerRef), and writes the binding onto the VolumeSnapshot — both our extended status.boundSnapshotContentName
 // and the legacy CSI status.boundVolumeSnapshotContentName/readyToUse (so the VS reads as a bound, ready
 // snapshot pointing at the imported VSC). SnapshotContentController owns Ready; the parent aggregates this
 // leaf through its childrenSnapshotContentRefs.
@@ -167,29 +167,31 @@ func (r *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// A child content belongs to its parent content. A standalone root has no parent: the generic
 	// binder creates its content and anchors it on a root ObjectKeeper. Wait for that binding rather
 	// than waiting for a parent that will never exist or creating a competing root content here.
-	ownerRef, pending, err := controllercommon.ResolveParentSnapshotContentOwnerRef(ctx, r.Client, vs)
+	parentContent, pending, err := controllercommon.ResolveParentSnapshotContent(ctx, r.Client, vs)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if pending {
 		return ctrl.Result{RequeueAfter: importPollInterval}, nil
 	}
+	var ownerRef metav1.OwnerReference
+	if parentContent != nil {
+		ownerRef = controllercommon.SnapshotContentOwnerReference(parentContent)
+	}
 
 	contentName, _, _ := unstructured.NestedString(vs.Object, "status", "boundSnapshotContentName")
 	if contentName == "" {
-		if ownerRef == nil {
+		if parentContent == nil {
 			return ctrl.Result{RequeueAfter: importPollInterval}, nil
 		}
 		contentName = snapshotbinding.StableContentName(vs.GetName(), vs.GetUID())
 		content := &storagev1alpha1.SnapshotContent{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            contentName,
-				OwnerReferences: []metav1.OwnerReference{*ownerRef},
-			},
+			Name:            contentName,
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
 			// snapshotRef points back at this extended VolumeSnapshot (the binding subject that sets
 			// status.boundSnapshotContentName on this content), enabling the restore handshake.
 			Spec: controllercommon.NewSnapshotContentSpec(
-				storagev1alpha1.SnapshotContentDeletionPolicyDelete,
+				controllercommon.ChildContentDeletionPolicy(parentContent),
 				controllercommon.SnapshotSubjectRefFromObject(vs),
 			),
 		}
@@ -207,10 +209,12 @@ func (r *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if cErr := r.Get(ctx, client.ObjectKey{Name: contentName}, content); cErr != nil {
 		return ctrl.Result{}, cErr
 	}
-	if ownerRef != nil {
-		if changed, eErr := controllercommon.EnsureLifecycleOwnerRef(ctx, r.Client, content, *ownerRef); eErr != nil {
-			return ctrl.Result{}, eErr
-		} else if changed {
+	if parentContent != nil {
+		changed, err := controllercommon.EnsureLifecycleOwnerRef(ctx, r.Client, content, ownerRef)
+		if err != nil {
+			return ctrl.Result{}, fmt.Errorf("ensure owner of imported SnapshotContent %s: %w", contentName, err)
+		}
+		if changed {
 			return ctrl.Result{RequeueAfter: controllercommon.RequeueAfterWrite}, nil
 		}
 	}

@@ -1,4 +1,14 @@
 type: object
+x-deckhouse-validations:
+  # Check type and syntax first so a CEL conversion error does not hide the message.
+  - expression: >-
+      !has(self.snapshotTtlAfterDelete) ||
+      (type(self.snapshotTtlAfterDelete) == string &&
+       self.snapshotTtlAfterDelete.matches('^[+]?(0|(([0-9]+([.][0-9]*)?|[.][0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$') &&
+       duration(self.snapshotTtlAfterDelete) >= duration('0s'))
+    message: >-
+      Invalid snapshotTtlAfterDelete. Use 0s to disable retention or a positive duration such as 24h or 1h30m.
+      For one week, replace 7d with 168h.
 properties:
   logLevel:
     type: string
@@ -20,8 +30,10 @@ properties:
       To learn more about the HA mode, refer to [High reliability and availability](/products/kubernetes-platform/documentation/v1/admin/configuration/high-reliability-and-availability/enable.html#enabling-ha-mode-for-individual-components).
   snapshotTtlAfterDelete:
     type: string
-    default: ""
+    default: "0s"
     description: |
-      Retention period for durable snapshot data after the Snapshot object is deleted. During this period, the snapshot remains recoverable.
+      How long to keep manifests and volume snapshots after the Snapshot is deleted. By default (`0s`), cleanup starts immediately.
 
-      Specify a Go duration, for example 24h or 168h. If the value is empty, the controller uses the default retention period of 30 days (720h).
+      To enable retention, specify a positive Go duration without spaces, such as `24h` or `1h30m`.
+      For one week, use `168h`. The module rejects unsupported values such as `7d`, empty strings and negative durations.
+      In both `Capture` and `Import` modes, the controller fixes the retention period when it creates the root ObjectKeeper.

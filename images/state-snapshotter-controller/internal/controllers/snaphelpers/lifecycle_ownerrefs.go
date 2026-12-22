@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -44,13 +45,17 @@ func RootObjectKeeperName(snapshotUID types.UID) string {
 	return names.ObjectKeeperName(snapshotUID)
 }
 
+// RootObjectKeeperTTL returns the configured retention, including zero.
+// A nil config or negative value uses the default.
 func RootObjectKeeperTTL(cfg *config.Options) time.Duration {
-	if cfg != nil && cfg.SnapshotTTLAfterDelete > 0 {
+	if cfg != nil && cfg.SnapshotTTLAfterDelete >= 0 {
 		return cfg.SnapshotTTLAfterDelete
 	}
 	return config.DefaultSnapshotTTLAfterDelete
 }
 
+// EnsureRootObjectKeeperWithTTL creates the root ObjectKeeper with the configured retention.
+// Existing keepers retain their mode and TTL when configuration changes.
 func EnsureRootObjectKeeperWithTTL(
 	ctx context.Context,
 	c client.Client,
@@ -64,7 +69,7 @@ func EnsureRootObjectKeeperWithTTL(
 	}
 	name := RootObjectKeeperName(snapshotObj.GetUID())
 	want := deckhousev1alpha1.ObjectKeeperSpec{
-		Mode: ObjectKeeperModeFollowObjectWithTTL,
+		Mode: ObjectKeeperModeFollowObject,
 		FollowObjectRef: &deckhousev1alpha1.FollowObjectRef{
 			APIVersion: snapshotGVK.GroupVersion().String(),
 			Kind:       snapshotGVK.Kind,
@@ -72,26 +77,13 @@ func EnsureRootObjectKeeperWithTTL(
 			Name:       snapshotObj.GetName(),
 			UID:        string(snapshotObj.GetUID()),
 		},
-		TTL: &metav1.Duration{Duration: RootObjectKeeperTTL(cfg)},
 	}
 
-	ok := &deckhousev1alpha1.ObjectKeeper{}
+	ok := new(deckhousev1alpha1.ObjectKeeper)
 	err := c.Get(ctx, client.ObjectKey{Name: name}, ok)
 	if err == nil {
 		if err := validateRootObjectKeeper(name, ok, want); err != nil {
 			return nil, ctrl.Result{}, err
-		}
-		if !rootObjectKeeperSpecMatches(want, ok) {
-			base := ok.DeepCopy()
-			ok.Spec = want
-			if err := c.Patch(ctx, ok, client.MergeFrom(base)); err != nil {
-				return nil, ctrl.Result{}, err
-			}
-			if apiReader != nil {
-				if err := apiReader.Get(ctx, client.ObjectKey{Name: name}, ok); err != nil {
-					return nil, ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
-				}
-			}
 		}
 		return ok, ctrl.Result{}, nil
 	}
@@ -107,17 +99,35 @@ func EnsureRootObjectKeeperWithTTL(
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec:       want,
 	}
-	if err := c.Create(ctx, ok); err != nil {
+	return createRootObjectKeeperWithTTL(ctx, c, apiReader, cfg, ok)
+}
+
+func createRootObjectKeeperWithTTL(
+	ctx context.Context,
+	c client.Client,
+	apiReader client.Reader,
+	cfg *config.Options,
+	ok *deckhousev1alpha1.ObjectKeeper,
+) (*deckhousev1alpha1.ObjectKeeper, ctrl.Result, error) {
+	if ttl := RootObjectKeeperTTL(cfg); ttl > 0 {
+		ok.Spec.Mode = ObjectKeeperModeFollowObjectWithTTL
+		ok.Spec.TTL = &metav1.Duration{Duration: ttl}
+	}
+	if err := c.Create(ctx, ok); err != nil && !apierrors.IsAlreadyExists(err) {
 		return nil, ctrl.Result{}, err
 	}
 	reader := apiReader
 	if reader == nil {
 		reader = c
 	}
-	if err := reader.Get(ctx, client.ObjectKey{Name: name}, ok); err != nil {
+	stored := new(deckhousev1alpha1.ObjectKeeper)
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(ok), stored); err != nil {
 		return nil, ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
 	}
-	return ok, ctrl.Result{}, nil
+	if err := validateRootObjectKeeper(ok.Name, stored, ok.Spec); err != nil {
+		return nil, ctrl.Result{}, err
+	}
+	return stored, ctrl.Result{}, nil
 }
 
 func validateRootObjectKeeper(name string, ok *deckhousev1alpha1.ObjectKeeper, want deckhousev1alpha1.ObjectKeeperSpec) error {
@@ -134,28 +144,6 @@ func validateRootObjectKeeper(name string, ok *deckhousev1alpha1.ObjectKeeper, w
 		return fmt.Errorf("ObjectKeeper %s belongs to another snapshot-run", name)
 	}
 	return nil
-}
-
-func rootObjectKeeperSpecMatches(want deckhousev1alpha1.ObjectKeeperSpec, got *deckhousev1alpha1.ObjectKeeper) bool {
-	if got.Spec.Mode != want.Mode {
-		return false
-	}
-	if got.Spec.FollowObjectRef == nil || want.FollowObjectRef == nil {
-		return false
-	}
-	gotRef := got.Spec.FollowObjectRef
-	wantRef := want.FollowObjectRef
-	if gotRef.APIVersion != wantRef.APIVersion ||
-		gotRef.Kind != wantRef.Kind ||
-		gotRef.Namespace != wantRef.Namespace ||
-		gotRef.Name != wantRef.Name ||
-		gotRef.UID != wantRef.UID {
-		return false
-	}
-	if got.Spec.TTL == nil || want.TTL == nil {
-		return got.Spec.TTL == nil && want.TTL == nil
-	}
-	return got.Spec.TTL.Duration == want.TTL.Duration
 }
 
 func RootObjectKeeperOwnerReference(ok *deckhousev1alpha1.ObjectKeeper) metav1.OwnerReference {
@@ -245,15 +233,6 @@ func SnapshotParentOwnerRef(obj client.Object) *metav1.OwnerReference {
 		}
 	}
 	return nil
-}
-
-func ResolveParentSnapshotContentOwnerRef(ctx context.Context, c client.Client, child client.Object) (*metav1.OwnerReference, bool, error) {
-	parentContent, pending, err := ResolveParentSnapshotContent(ctx, c, child)
-	if err != nil || pending || parentContent == nil {
-		return nil, pending, err
-	}
-	ref := SnapshotContentOwnerReference(parentContent)
-	return &ref, false, nil
 }
 
 // ResolveParentSnapshotContent returns the SnapshotContent bound to the parent snapshot of child: the

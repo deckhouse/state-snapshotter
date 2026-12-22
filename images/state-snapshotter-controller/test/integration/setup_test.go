@@ -787,9 +787,10 @@ var _ = BeforeSuite(func() {
 	Expect(err).NotTo(HaveOccurred())
 	Expect(mgr).NotTo(BeNil())
 
-	// Setup config
+	// Retention tests need the content to outlive its Snapshot.
 	testCfg = &config.Options{
-		DefaultTTL: 168 * time.Hour,
+		DefaultTTL:             168 * time.Hour,
+		SnapshotTTLAfterDelete: 720 * time.Hour,
 	}
 
 	integrationLog := logger.NewNop()

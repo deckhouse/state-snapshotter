@@ -20,7 +20,24 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/storage/v1alpha1"
+	deckhousev1alpha1 "github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/deckhouseio/v1alpha1"
 )
+
+// RootContentDeletionPolicy returns the policy saved by a core Snapshot's root ObjectKeeper.
+func RootContentDeletionPolicy(keeper *deckhousev1alpha1.ObjectKeeper) string {
+	if keeper.Spec.Mode == ObjectKeeperModeFollowObject {
+		return storagev1alpha1.SnapshotContentDeletionPolicyDelete
+	}
+	return storagev1alpha1.SnapshotContentDeletionPolicyRetain
+}
+
+// ChildContentDeletionPolicy returns the parent's content policy, treating an unset policy as Retain.
+func ChildContentDeletionPolicy(parent *storagev1alpha1.SnapshotContent) string {
+	if parent != nil && parent.Spec.DeletionPolicy == storagev1alpha1.SnapshotContentDeletionPolicyDelete {
+		return storagev1alpha1.SnapshotContentDeletionPolicyDelete
+	}
+	return storagev1alpha1.SnapshotContentDeletionPolicyRetain
+}
 
 // NewSnapshotContentSpec builds the immutable SnapshotContent spec shared by every content-creation
 // site (capture root, import root, generic/domain import leaf, extended VolumeSnapshot import, orphan

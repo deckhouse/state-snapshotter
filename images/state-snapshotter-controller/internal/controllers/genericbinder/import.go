@@ -18,6 +18,7 @@ package genericbinder
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -57,8 +58,8 @@ func snapshotIsImportMode(obj *unstructured.Unstructured) bool {
 // from the out-of-band uploaded payload + the leaf's DataImport, instead of projecting a live capture
 // (MCR/VCR). It is the import twin of the capture path (ensureSnapshotContentLinks) and uses the SAME
 // common controllers / SnapshotContent so there is a single content materializer for capture and import:
-//   - content: create the cluster-scoped SnapshotContent (deletionPolicy=Delete for import — no live
-//     source to re-capture from) owned by the parent SnapshotContent, then bind boundSnapshotContentName;
+//   - content: create the cluster-scoped SnapshotContent with its parent's policy (the root core Snapshot
+//     uses its ObjectKeeper's policy), then bind boundSnapshotContentName;
 //   - manifest leg: publish the reconstructed ManifestCheckpoint (manifests-and-children-refs-upload keyed
 //     to the leaf UID);
 //   - children: publish the content-graph edges from the uploaded namespaced child refs;
@@ -86,20 +87,22 @@ func (r *GenericSnapshotBinderController) reconcileGenericImport(
 	logger := log.FromContext(ctx)
 	gvk := obj.GetObjectKind().GroupVersionKind()
 
-	// Content owner: a non-root imported leaf's SnapshotContent is owned by the parent's SnapshotContent
-	// (d8 sets child->parent ownerRefs); a ROOT import snapshot's content is owned by the root ObjectKeeper
-	// exactly like the capture root. Resolve the parent ownerRef first; a nil (non-pending) result means
-	// this is a root, which the binder now also creates (creator=binder).
-	ownerRef, pending, err := controllercommon.ResolveParentSnapshotContentOwnerRef(ctx, r.Client, obj)
+	// The same parent content supplies both the owner reference and the deletion policy.
+	parentContent, pending, err := controllercommon.ResolveParentSnapshotContent(ctx, r.Client, obj)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	isRoot := false
-	if ownerRef == nil {
-		if pending {
-			// Parent content not yet materialized (bottom-up convergence); poll.
-			return ctrl.Result{RequeueAfter: importContentPollInterval}, nil
-		}
+	if pending {
+		return ctrl.Result{RequeueAfter: importContentPollInterval}, nil
+	}
+	var ownerRef metav1.OwnerReference
+	contentDeletionPolicy := storagev1alpha1.SnapshotContentDeletionPolicyDelete
+	if parentContent != nil {
+		ownerRef = controllercommon.SnapshotContentOwnerReference(parentContent)
+		contentDeletionPolicy = controllercommon.ChildContentDeletionPolicy(parentContent)
+	}
+	isRoot := parentContent == nil
+	if isRoot {
 		if !snapshot.IsRootSnapshot(obj) {
 			// A non-root import leaf with no parent ownerRef and not pending is a misconfiguration (the
 			// child->parent ownerRef never arrived and never will); stop instead of requeueing forever.
@@ -107,12 +110,6 @@ func (r *GenericSnapshotBinderController) reconcileGenericImport(
 				"snapshot", obj.GetName(), "gvk", gvk.String())
 			return ctrl.Result{}, nil
 		}
-		// Root import: the binder is the creator for import roots too,
-		// not the namespace Snapshot orchestrator. Anchor the root content on the root ObjectKeeper (unified
-		// TTL GC) exactly like the capture root; the orchestrator (reconcileImport) mirrors Ready and the
-		// aggregator projects the manifest leg + children edges. The binder is the creator ONLY for the root
-		// (see the isRoot early-return after create+bind below).
-		isRoot = true
 		objectKeeper, okRes, okErr := controllercommon.EnsureRootObjectKeeperWithTTL(ctx, r.Client, r.APIReader, r.Config, obj, gvk)
 		if okErr != nil {
 			return ctrl.Result{}, okErr
@@ -120,19 +117,22 @@ func (r *GenericSnapshotBinderController) reconcileGenericImport(
 		if okRes.Requeue || okRes.RequeueAfter > 0 {
 			return okRes, nil
 		}
-		ref := controllercommon.RootObjectKeeperOwnerReference(objectKeeper)
-		ownerRef = &ref
+		ownerRef = controllercommon.RootObjectKeeperOwnerReference(objectKeeper)
+		if gvk == storagev1alpha1.SchemeGroupVersion.WithKind(controllercommon.KindSnapshot) {
+			contentDeletionPolicy = controllercommon.RootContentDeletionPolicy(objectKeeper)
+		}
 	}
 
 	contentName := snapshotLike.GetStatusContentName()
 	if contentName == "" {
 		contentName = snapshotbinding.StableContentName(obj.GetName(), obj.GetUID())
 		content := &storagev1alpha1.SnapshotContent{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            contentName,
-				OwnerReferences: []metav1.OwnerReference{*ownerRef},
-			},
-			Spec: importSnapshotContentSpec(obj),
+			Name:            contentName,
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+			Spec: controllercommon.NewSnapshotContentSpec(
+				contentDeletionPolicy,
+				controllercommon.SnapshotSubjectRefFromObject(obj),
+			),
 		}
 		if err := r.Create(ctx, content); err != nil && !errors.IsAlreadyExists(err) {
 			return ctrl.Result{}, err
@@ -166,9 +166,11 @@ func (r *GenericSnapshotBinderController) reconcileGenericImport(
 		logger.V(1).Info("Bound import SnapshotContent is gone; surfacing the degradation on the leaf", "content", contentName)
 		return ctrl.Result{}, r.checkConsistencyAndSetReady(ctx, snapshotLike, obj)
 	}
-	if changed, err := controllercommon.EnsureLifecycleOwnerRef(ctx, r.Client, content, *ownerRef); err != nil {
-		return ctrl.Result{}, err
-	} else if changed {
+	changed, err := controllercommon.EnsureLifecycleOwnerRef(ctx, r.Client, content, ownerRef)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("ensure owner of imported SnapshotContent %s: %w", contentName, err)
+	}
+	if changed {
 		return ctrl.Result{RequeueAfter: controllercommon.RequeueAfterWrite}, nil
 	}
 
@@ -280,16 +282,4 @@ func (r *GenericSnapshotBinderController) reconcileGenericImport(
 		return ctrl.Result{RequeueAfter: importContentPollInterval}, nil
 	}
 	return ctrl.Result{}, nil
-}
-
-// importSnapshotContentSpec returns the SnapshotContent spec for an imported leaf: deletionPolicy=Delete
-// (capture uses Retain) and snapshotRef pointing back at the leaf snapshot itself (the binding subject
-// that sets status.boundSnapshotContentName on this content). An imported tree has no live source to
-// re-capture from, so deleting the import root must reclaim the materialized content+artifacts rather
-// than park them in the TTL bin.
-func importSnapshotContentSpec(leaf *unstructured.Unstructured) storagev1alpha1.SnapshotContentSpec {
-	return controllercommon.NewSnapshotContentSpec(
-		storagev1alpha1.SnapshotContentDeletionPolicyDelete,
-		controllercommon.SnapshotSubjectRefFromObject(leaf),
-	)
 }

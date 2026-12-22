@@ -41,15 +41,17 @@ import (
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/unifiedbootstrap"
 )
 
+func deleteSnapshotTestObject(ctx SpecContext, obj client.Object) error {
+	return client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+}
+
 // deletionPolicyNamespace creates a namespace holding one ConfigMap, so a capture of it has something to
 // store, and removes it after the spec.
 func deletionPolicyNamespace(ctx context.Context, prefix string) string {
 	GinkgoHelper()
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: prefix}}
 	Expect(k8sClient.Create(ctx, ns)).To(Succeed())
-	DeferCleanup(func() {
-		_ = k8sClient.Delete(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns.Name}})
-	})
+	DeferCleanup(deleteSnapshotTestObject, ns)
 	Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "payload", Namespace: ns.Name},
 		Data:       map[string]string{"k": "v"},
@@ -57,21 +59,13 @@ func deletionPolicyNamespace(ctx context.Context, prefix string) string {
 	return ns.Name
 }
 
-// deletionPolicySnapshot builds a Snapshot as unstructured, which is how a client that sets fields the typed
-// API may not hold (an unknown value, a field on the wrong mode) reaches the apiserver.
-func deletionPolicySnapshot(ns, name, mode, policy string) *unstructured.Unstructured {
-	spec := map[string]interface{}{}
-	if mode != "" {
-		spec["mode"] = mode
-	}
-	if policy != "" {
-		spec["deletionPolicy"] = policy
-	}
-	return &unstructured.Unstructured{Object: map[string]interface{}{
+// legacyCapture sends the removed field the way older clients still do.
+func legacyCapture(ns string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": storagev1alpha1.SchemeGroupVersion.String(),
-		"kind":       "Snapshot",
-		"metadata":   map[string]interface{}{"name": name, "namespace": ns},
-		"spec":       spec,
+		"kind":       storagev1alpha1.SnapshotKind,
+		"metadata":   map[string]any{"name": "snap", "namespace": ns},
+		"spec":       map[string]any{"mode": "Capture", "deletionPolicy": "Delete"},
 	}}
 }
 
@@ -91,212 +85,115 @@ func waitDeletionPolicyRootReady(ctx context.Context, key types.NamespacedName) 
 	return content
 }
 
-// spec.deletionPolicy lets the creator of a capture root choose, once, whether deleting it parks the stored
-// tree in the recycle bin (Retain, the behaviour of every tree before the field existed) or reclaims it
-// right away (Delete). The admission half is CEL on the CRD, so it is checked against the apiserver here; a
-// fake client would bypass it.
-var _ = Describe("Integration: Snapshot spec.deletionPolicy", func() {
-	Describe("admission", func() {
-		var ns string
-		BeforeEach(func() {
-			nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "ss-snap-delpolicy-cel-"}}
-			Expect(k8sClient.Create(context.Background(), nsObj)).To(Succeed())
-			ns = nsObj.Name
-			DeferCleanup(func() {
-				_ = k8sClient.Delete(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
-			})
-		})
-
-		// Import is refused with either value: an imported tree is always reclaimed on deletion, so the field
-		// there could only restate that (Delete) or promise something the controller does not do (Retain).
-		DescribeTable("refuses the field on an Import snapshot",
-			func(name, policy string) {
-				err := k8sClient.Create(context.Background(), deletionPolicySnapshot(ns, name, string(storagev1alpha1.SnapshotModeImport), policy))
-				Expect(apierrors.IsInvalid(err)).To(BeTrue(), "want an admission rejection, got %v", err)
-				Expect(err.Error()).To(ContainSubstring("spec.deletionPolicy applies to Capture only"))
-			},
-			Entry("Delete", "import-delete", storagev1alpha1.SnapshotContentDeletionPolicyDelete),
-			Entry("Retain", "import-retain", storagev1alpha1.SnapshotContentDeletionPolicyRetain),
-		)
-
-		It("still accepts an Import snapshot without the field", func() {
-			Expect(k8sClient.Create(context.Background(), deletionPolicySnapshot(ns, "import-plain", string(storagev1alpha1.SnapshotModeImport), ""))).To(Succeed())
-		})
-
-		DescribeTable("accepts the field on a Capture snapshot and stores it as sent",
-			func(name, mode, policy string) {
-				created := deletionPolicySnapshot(ns, name, mode, policy)
-				Expect(k8sClient.Create(context.Background(), created)).To(Succeed())
-				got, _, err := unstructured.NestedString(created.Object, "spec", "deletionPolicy")
-				Expect(err).NotTo(HaveOccurred())
-				Expect(got).To(Equal(policy), "the field is not defaulted: what is stored is what was sent")
-			},
-			Entry("Capture, Delete", "capture-delete", string(storagev1alpha1.SnapshotModeCapture), storagev1alpha1.SnapshotContentDeletionPolicyDelete),
-			Entry("Capture, Retain", "capture-retain", string(storagev1alpha1.SnapshotModeCapture), storagev1alpha1.SnapshotContentDeletionPolicyRetain),
-			Entry("mode omitted, Delete", "default-mode-delete", "", storagev1alpha1.SnapshotContentDeletionPolicyDelete),
-			Entry("field omitted", "capture-omitted", string(storagev1alpha1.SnapshotModeCapture), ""),
-		)
-
-		It("refuses a value outside Retain and Delete", func() {
-			err := k8sClient.Create(context.Background(), deletionPolicySnapshot(ns, "capture-orphan", string(storagev1alpha1.SnapshotModeCapture), "Orphan"))
-			Expect(apierrors.IsInvalid(err)).To(BeTrue(), "want an admission rejection, got %v", err)
-		})
-
-		// The spec-level self == oldSelf rule covers the new field as well: the policy is chosen at creation,
-		// and neither setting it later nor changing it is possible.
-		DescribeTable("refuses changing the field after creation",
-			func(name, from, to string) {
-				ctx := context.Background()
-				Expect(k8sClient.Create(ctx, deletionPolicySnapshot(ns, name, string(storagev1alpha1.SnapshotModeCapture), from))).To(Succeed())
-				key := client.ObjectKey{Namespace: ns, Name: name}
-				Eventually(func(g Gomega) {
-					cur := &storagev1alpha1.Snapshot{}
-					g.Expect(k8sClient.Get(ctx, key, cur)).To(Succeed())
-					cur.Spec.DeletionPolicy = to
-					err := k8sClient.Update(ctx, cur)
-					g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "want an admission rejection of the spec change, got %v", err)
-				}).Should(Succeed())
-			},
-			Entry("Retain to Delete", "change-retain-delete", storagev1alpha1.SnapshotContentDeletionPolicyRetain, storagev1alpha1.SnapshotContentDeletionPolicyDelete),
-			Entry("Delete to Retain", "change-delete-retain", storagev1alpha1.SnapshotContentDeletionPolicyDelete, storagev1alpha1.SnapshotContentDeletionPolicyRetain),
-			Entry("omitted to Delete", "change-omitted-delete", "", storagev1alpha1.SnapshotContentDeletionPolicyDelete),
-		)
+var _ = Describe("Integration: Snapshot retention", func() {
+	It("rejects the removed field under strict validation", func(ctx SpecContext) {
+		ns := deletionPolicyNamespace(ctx, "ss-snap-strict-")
+		snap := legacyCapture(ns)
+		err := k8sClient.Create(ctx, snap, client.FieldValidation(metav1.FieldValidationStrict))
+		Expect(apierrors.IsBadRequest(err)).To(BeTrue(), "expected strict field validation to fail, got %v", err)
+		Expect(err).To(MatchError(ContainSubstring("spec.deletionPolicy")))
 	})
 
-	It("Retain: the root content takes the policy and is parked under the root ObjectKeeper after deletion", func() {
-		ctx := context.Background()
-		ns := deletionPolicyNamespace(ctx, "ss-snap-delpolicy-retain-")
-		snap := &storagev1alpha1.Snapshot{
-			ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: ns},
-			Spec: storagev1alpha1.SnapshotSpec{
-				Mode:           storagev1alpha1.SnapshotModeCapture,
-				DeletionPolicy: storagev1alpha1.SnapshotContentDeletionPolicyRetain,
-			},
-		}
-		Expect(k8sClient.Create(ctx, snap)).To(Succeed())
-		key := client.ObjectKeyFromObject(snap)
-		content := waitDeletionPolicyRootReady(ctx, key)
-		DeferCleanup(func() {
-			_ = k8sClient.Delete(context.Background(), &storagev1alpha1.SnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: content.Name}})
-		})
+	deleteAndCheckRetention := func(ctx SpecContext, snap client.Object, content *storagev1alpha1.SnapshotContent) {
+		GinkgoHelper()
+		DeferCleanup(deleteSnapshotTestObject, content)
 		Expect(content.Spec.DeletionPolicy).To(Equal(storagev1alpha1.SnapshotContentDeletionPolicyRetain))
-		okName := snapshot.GenerateObjectKeeperName(snap.UID)
+		key := client.ObjectKeyFromObject(snap)
+		okName := snapshot.GenerateObjectKeeperName(snap.GetUID())
 
 		Expect(k8sClient.Delete(ctx, snap)).To(Succeed())
 		Eventually(func(g Gomega) {
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &storagev1alpha1.Snapshot{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, new(storagev1alpha1.Snapshot)))).To(BeTrue())
 		}).WithTimeout(60 * time.Second).WithPolling(200 * time.Millisecond).Should(Succeed())
 
-		// Parked in the recycle bin: the content outlives its Snapshot, latched as orphaned, still owned by
-		// the ObjectKeeper whose TTL decides when it goes.
-		ok := &deckhousev1alpha1.ObjectKeeper{}
+		ok := new(deckhousev1alpha1.ObjectKeeper)
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: okName}, ok)).To(Succeed())
+		Expect(ok.Spec.Mode).To(Equal(controllers.ObjectKeeperModeFollowObjectWithTTL))
 		Expect(ok.Spec.TTL).NotTo(BeNil())
-		Expect(ok.Spec.TTL.Duration).To(BeNumerically(">", 0))
+		Expect(ok.Spec.TTL.Duration).To(Equal(testCfg.SnapshotTTLAfterDelete))
 		Eventually(func(g Gomega) {
-			parked := &storagev1alpha1.SnapshotContent{}
+			parked := new(storagev1alpha1.SnapshotContent)
 			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: content.Name}, parked)).To(Succeed())
+			g.Expect(parked.UID).To(Equal(content.UID))
 			g.Expect(parked.DeletionTimestamp).To(BeNil())
 			g.Expect(parked.Status.BoundSnapshotDeleted).To(BeTrue())
 			g.Expect(rootContentOwnerRefToObjectKeeper(parked.OwnerReferences, okName, ok.UID)).To(BeTrue())
 		}).WithTimeout(30 * time.Second).WithPolling(200 * time.Millisecond).Should(Succeed())
+	}
+
+	It("retains a bound import even when the upload has not finished", func(ctx SpecContext) {
+		ns := deletionPolicyNamespace(ctx, "ss-snap-import-")
+		snap := &storagev1alpha1.Snapshot{
+			Name:      "import",
+			Namespace: ns,
+			Spec:      storagev1alpha1.SnapshotSpec{Mode: storagev1alpha1.SnapshotModeImport},
+		}
+		Expect(k8sClient.Create(ctx, snap, client.FieldValidation(metav1.FieldValidationStrict))).To(Succeed())
+		DeferCleanup(deleteSnapshotTestObject, snap)
+		bound := pr7WaitSnapshotBound(ctx, client.ObjectKeyFromObject(snap))
+		content := new(storagev1alpha1.SnapshotContent)
+		Expect(mgr.GetAPIReader().Get(ctx, client.ObjectKey{Name: bound.Status.BoundSnapshotContentName}, content)).To(Succeed())
+		deleteAndCheckRetention(ctx, snap, content)
 	})
 
-	It("Delete: the root content takes the policy and is deleted together with the root, without the TTL", func() {
-		ctx := context.Background()
-		ns := deletionPolicyNamespace(ctx, "ss-snap-delpolicy-delete-")
-		snap := &storagev1alpha1.Snapshot{
-			ObjectMeta: metav1.ObjectMeta{Name: "snap", Namespace: ns},
-			Spec:       storagev1alpha1.SnapshotSpec{DeletionPolicy: storagev1alpha1.SnapshotContentDeletionPolicyDelete},
-		}
+	It("ignores a legacy Delete request and keeps the configured retention for an ordinary capture", func(ctx SpecContext) {
+		ns := deletionPolicyNamespace(ctx, "ss-snap-retain-")
+		snap := legacyCapture(ns)
 		Expect(k8sClient.Create(ctx, snap)).To(Succeed())
-		key := client.ObjectKeyFromObject(snap)
-		content := waitDeletionPolicyRootReady(ctx, key)
-		Expect(content.Spec.DeletionPolicy).To(Equal(storagev1alpha1.SnapshotContentDeletionPolicyDelete))
-		// Same ownership shape as a Retain tree: only what the root's deletion does differs.
-		ok := &deckhousev1alpha1.ObjectKeeper{}
-		okName := snapshot.GenerateObjectKeeperName(snap.UID)
-		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: okName}, ok)).To(Succeed())
-		Expect(rootContentOwnerRefToObjectKeeper(content.OwnerReferences, okName, ok.UID)).To(BeTrue())
-
-		Expect(k8sClient.Delete(ctx, snap)).To(Succeed())
-		// The content is gone first — the root keeps its finalizer until it is — and the keeper's TTL, which
-		// is far longer than this spec, has nothing to do with it.
-		Eventually(func(g Gomega) {
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: content.Name}, &storagev1alpha1.SnapshotContent{}))).To(BeTrue())
-		}).WithTimeout(60 * time.Second).WithPolling(200 * time.Millisecond).Should(Succeed())
-		Eventually(func(g Gomega) {
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &storagev1alpha1.Snapshot{}))).To(BeTrue())
-		}).WithTimeout(60 * time.Second).WithPolling(200 * time.Millisecond).Should(Succeed())
+		Expect(snap.Object["spec"]).NotTo(HaveKey("deletionPolicy"))
+		content := waitDeletionPolicyRootReady(ctx, client.ObjectKeyFromObject(snap))
+		deleteAndCheckRetention(ctx, snap, content)
 	})
 
 	// A child content copies the policy of its parent's content. The child here is a generic snapshot kind
 	// controlled by the root Snapshot — the same shape as an orphan-PVC VolumeSnapshot node or a domain
 	// child — driven by a manager-registered generic binder.
-	DescribeTable("a child content inherits the root's policy",
-		func(rootPolicy, wantChild string) {
-			ctx := context.Background()
-			childGVK := schema.GroupVersionKind{Group: "test.deckhouse.io", Version: "v1alpha1", Kind: "RegistrationTestSnapshot"}
-			registerGenericMirrorBinderOnce.Do(func() {
-				binder, err := controllers.NewGenericSnapshotBinderController(mgr.GetClient(), mgr.GetAPIReader(), scheme, testCfg, nil)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(binder.AddWatchForPair(mgr, childGVK, unifiedbootstrap.CommonSnapshotContentGVK())).To(Succeed())
-			})
+	It("a child content inherits retention from the root content", func(ctx SpecContext) {
+		childGVK := schema.GroupVersionKind{Group: "test.deckhouse.io", Version: "v1alpha1", Kind: "RegistrationTestSnapshot"}
+		registerGenericMirrorBinderOnce.Do(func() {
+			binder, err := controllers.NewGenericSnapshotBinderController(mgr.GetClient(), mgr.GetAPIReader(), scheme, testCfg, nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(binder.AddWatchForPair(mgr, childGVK, unifiedbootstrap.CommonSnapshotContentGVK())).To(Succeed())
+		})
 
-			ns := deletionPolicyNamespace(ctx, "ss-snap-delpolicy-child-")
-			root := &storagev1alpha1.Snapshot{
-				ObjectMeta: metav1.ObjectMeta{Name: "root", Namespace: ns},
-				Spec:       storagev1alpha1.SnapshotSpec{DeletionPolicy: rootPolicy},
-			}
-			Expect(k8sClient.Create(ctx, root)).To(Succeed())
-			rootKey := client.ObjectKeyFromObject(root)
-			rootContent := &storagev1alpha1.SnapshotContent{}
-			Eventually(func(g Gomega) {
-				fresh := &storagev1alpha1.Snapshot{}
-				g.Expect(k8sClient.Get(ctx, rootKey, fresh)).To(Succeed())
-				g.Expect(fresh.Status.BoundSnapshotContentName).NotTo(BeEmpty())
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: fresh.Status.BoundSnapshotContentName}, rootContent)).To(Succeed())
-			}).WithTimeout(90 * time.Second).WithPolling(300 * time.Millisecond).Should(Succeed())
-			DeferCleanup(func() {
-				_ = k8sClient.Delete(context.Background(), &storagev1alpha1.SnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: rootContent.Name}})
-			})
+		ns := deletionPolicyNamespace(ctx, "ss-snap-delpolicy-child-")
+		root := &storagev1alpha1.Snapshot{Name: "root", Namespace: ns}
+		Expect(k8sClient.Create(ctx, root)).To(Succeed())
+		DeferCleanup(deleteSnapshotTestObject, root)
+		rootContent := waitDeletionPolicyRootReady(ctx, client.ObjectKeyFromObject(root))
+		DeferCleanup(deleteSnapshotTestObject, rootContent)
 
-			child := &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{}}}
-			child.SetGroupVersionKind(childGVK)
-			child.SetNamespace(ns)
-			child.SetName("child")
-			controller := true
-			child.SetOwnerReferences([]metav1.OwnerReference{{
-				APIVersion: storagev1alpha1.SchemeGroupVersion.String(),
-				Kind:       "Snapshot",
-				Name:       root.Name,
-				UID:        root.UID,
-				Controller: &controller,
-			}})
-			Expect(k8sClient.Create(ctx, child)).To(Succeed())
-			DeferCleanup(func() { _ = client.IgnoreNotFound(k8sClient.Delete(context.Background(), child)) })
+		child := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{}}}
+		child.SetGroupVersionKind(childGVK)
+		child.SetNamespace(ns)
+		child.SetName("child")
+		child.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: storagev1alpha1.SchemeGroupVersion.String(),
+			Kind:       storagev1alpha1.SnapshotKind,
+			Name:       root.Name,
+			UID:        root.UID,
+			Controller: new(true),
+		}})
+		Expect(k8sClient.Create(ctx, child)).To(Succeed())
+		DeferCleanup(deleteSnapshotTestObject, child)
 
-			childContent := &storagev1alpha1.SnapshotContent{}
-			Eventually(func(g Gomega) {
-				fresh := &unstructured.Unstructured{}
-				fresh.SetGroupVersionKind(childGVK)
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(child), fresh)).To(Succeed())
-				bound, _, _ := unstructured.NestedString(fresh.Object, "status", "boundSnapshotContentName")
-				g.Expect(bound).NotTo(BeEmpty())
-				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bound}, childContent)).To(Succeed())
-			}).WithTimeout(90 * time.Second).WithPolling(300 * time.Millisecond).Should(Succeed())
-			DeferCleanup(func() {
-				_ = k8sClient.Delete(context.Background(), &storagev1alpha1.SnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: childContent.Name}})
-			})
+		childContent := new(storagev1alpha1.SnapshotContent)
+		Eventually(func(g Gomega) {
+			fresh := new(unstructured.Unstructured)
+			fresh.SetGroupVersionKind(childGVK)
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(child), fresh)).To(Succeed())
+			bound, _, err := unstructured.NestedString(fresh.Object, "status", "boundSnapshotContentName")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(bound).NotTo(BeEmpty())
+			g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bound}, childContent)).To(Succeed())
+		}).WithTimeout(90 * time.Second).WithPolling(300 * time.Millisecond).Should(Succeed())
+		DeferCleanup(deleteSnapshotTestObject, childContent)
 
-			Expect(childContent.Spec.DeletionPolicy).To(Equal(wantChild))
-			owner := metav1.GetControllerOf(childContent)
-			Expect(owner).NotTo(BeNil())
-			Expect(owner.Kind).To(Equal("SnapshotContent"))
-			Expect(owner.UID).To(Equal(rootContent.UID), "the content the policy is copied from is the one that owns the child")
-		},
-		Entry("Delete root", storagev1alpha1.SnapshotContentDeletionPolicyDelete, storagev1alpha1.SnapshotContentDeletionPolicyDelete),
-		Entry("Retain root", storagev1alpha1.SnapshotContentDeletionPolicyRetain, storagev1alpha1.SnapshotContentDeletionPolicyRetain),
-		Entry("root without the field", "", storagev1alpha1.SnapshotContentDeletionPolicyRetain),
-	)
+		Expect(rootContent.Spec.DeletionPolicy).To(Equal(storagev1alpha1.SnapshotContentDeletionPolicyRetain))
+		Expect(childContent.Spec.DeletionPolicy).To(Equal(rootContent.Spec.DeletionPolicy))
+		owner := metav1.GetControllerOf(childContent)
+		Expect(owner).NotTo(BeNil())
+		Expect(owner.Kind).To(Equal("SnapshotContent"))
+		Expect(owner.UID).To(Equal(rootContent.UID), "the content the policy is copied from is the one that owns the child")
+	})
 })

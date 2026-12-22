@@ -17,36 +17,39 @@ limitations under the License.
 package config
 
 import (
+	"os"
 	"testing"
 	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 )
 
-// The production recycle-bin retention default must be 30 days (720h), not the former 1m DEBUG value.
-func TestDefaultSnapshotTTLAfterDeleteIs720h(t *testing.T) {
-	if DefaultSnapshotTTLAfterDelete != 720*time.Hour {
-		t.Fatalf("DefaultSnapshotTTLAfterDelete = %s, want 720h (30 days)", DefaultSnapshotTTLAfterDelete)
-	}
+func TestConfig(t *testing.T) {
+	// NewConfig otherwise reads the namespace from the service account mount.
+	t.Setenv(ControllerNamespaceEnv, "test")
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Config Suite")
 }
 
-func TestResolveSnapshotTTLAfterDelete(t *testing.T) {
-	t.Run("empty env falls back to built-in 720h default", func(t *testing.T) {
-		t.Setenv(EnvSnapshotTTLAfterDelete, "")
-		if got := resolveSnapshotTTLAfterDelete(); got != 720*time.Hour {
-			t.Fatalf("resolveSnapshotTTLAfterDelete() = %s, want 720h", got)
-		}
-	})
+var _ = DescribeTable("snapshot retention after deletion",
+	func(value string, want time.Duration) {
+		GinkgoT().Setenv(EnvSnapshotTTLAfterDelete, value)
+		Expect(NewConfig().SnapshotTTLAfterDelete).To(Equal(want))
+	},
+	Entry("zero disables retention", "0", time.Duration(0)),
+	Entry("zero with a unit disables retention", "0s", time.Duration(0)),
+	Entry("a positive duration overrides the default", "48h", 48*time.Hour),
+	Entry("the previous retention remains available explicitly", "720h", 720*time.Hour),
+	Entry("an empty setting uses the default", "", time.Duration(0)),
+	Entry("a whitespace-only setting uses the default", " \t\n", time.Duration(0)),
+	Entry("a negative duration uses the default", "-1h", time.Duration(0)),
+	Entry("an unsupported duration unit uses the default", "7d", time.Duration(0)),
+)
 
-	t.Run("env overrides default", func(t *testing.T) {
-		t.Setenv(EnvSnapshotTTLAfterDelete, "48h")
-		if got := resolveSnapshotTTLAfterDelete(); got != 48*time.Hour {
-			t.Fatalf("resolveSnapshotTTLAfterDelete() = %s, want 48h", got)
-		}
-	})
-
-	t.Run("invalid/non-positive env falls back to default", func(t *testing.T) {
-		t.Setenv(EnvSnapshotTTLAfterDelete, "not-a-duration")
-		if got := resolveSnapshotTTLAfterDelete(); got != 720*time.Hour {
-			t.Fatalf("resolveSnapshotTTLAfterDelete() = %s, want 720h fallback", got)
-		}
-	})
-}
+var _ = It("disables retention when the setting is absent", func() {
+	// Setenv registers cleanup to restore the original environment after Unsetenv.
+	GinkgoT().Setenv(EnvSnapshotTTLAfterDelete, "")
+	Expect(os.Unsetenv(EnvSnapshotTTLAfterDelete)).To(Succeed())
+	Expect(NewConfig().SnapshotTTLAfterDelete).To(BeZero())
+})

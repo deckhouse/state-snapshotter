@@ -277,7 +277,7 @@ func (r *GenericSnapshotBinderController) Reconcile(ctx context.Context, req ctr
 
 	// Eager content shell (creator/main): the SnapshotContent object is
 	// created and BOUND as soon as the snapshot exists, decoupled from the domain phase>=Planned barrier.
-	// This is the deadlock fix. A child's ResolveParentSnapshotContentOwnerRef needs the parent content
+	// This is the deadlock fix. A child's ResolveParentSnapshotContent needs the parent content
 	// BOUND (not just created), and the namespace root's pre-Planned orphan wave needs its children Ready
 	// (which needs their content bound) — both would otherwise wait on a content that was only created at
 	// Planned, forming a cycle (root content <- root Planned <- children Ready <- child content bound <-
@@ -290,8 +290,7 @@ func (r *GenericSnapshotBinderController) Reconcile(ctx context.Context, req ctr
 	// condition is needed; status.boundSnapshotContentName is the durable "content created" signal.
 	contentName := snapshotLike.GetStatusContentName()
 
-	// Step 1: Create ObjectKeeper for root snapshots first (needed for SnapshotContent ownerRef). The same
-	// switch settles the deletionPolicy a new content gets (see deletion_policy.go).
+	// Step 1: Resolve the content owner and the deletion policy for new content.
 	var contentOwnerRef *metav1.OwnerReference
 	contentDeletionPolicy := storagev1alpha1.SnapshotContentDeletionPolicyRetain
 	switch {
@@ -327,8 +326,9 @@ func (r *GenericSnapshotBinderController) Reconcile(ctx context.Context, req ctr
 		}
 		ref := controllercommon.RootObjectKeeperOwnerReference(objectKeeper)
 		contentOwnerRef = &ref
-		if contentDeletionPolicy, err = rootContentDeletionPolicy(obj); err != nil {
-			return ctrl.Result{}, err
+		// The keeper records the TTL chosen for this snapshot, even if the module setting has changed.
+		if obj.GroupVersionKind() == storagev1alpha1.SchemeGroupVersion.WithKind(controllercommon.KindSnapshot) {
+			contentDeletionPolicy = controllercommon.RootContentDeletionPolicy(objectKeeper)
 		}
 
 	default:
@@ -342,7 +342,7 @@ func (r *GenericSnapshotBinderController) Reconcile(ctx context.Context, req ctr
 		if parentContent != nil {
 			ref := controllercommon.SnapshotContentOwnerReference(parentContent)
 			contentOwnerRef = &ref
-			contentDeletionPolicy = childContentDeletionPolicy(parentContent)
+			contentDeletionPolicy = controllercommon.ChildContentDeletionPolicy(parentContent)
 		}
 	}
 	if contentName != "" && contentOwnerRef != nil {
@@ -388,11 +388,8 @@ func (r *GenericSnapshotBinderController) Reconcile(ctx context.Context, req ctr
 		contentObj.SetName(contentName)
 		// SnapshotContent is cluster-scoped, no namespace
 
-		// Minimal spec: the deletionPolicy the tree's creator chose (Retain unless the root Snapshot asked
-		// for Delete; see deletion_policy.go). The spec is immutable; all data/result wiring is published
-		// into content.status by the owning controller, never carried in spec. snapshotRef is the
-		// required anti-spoofing back-reference to this domain XXXSnapshot (the binding subject that sets
-		// status.boundSnapshotContentName on the content).
+		// The snapshotRef identifies the snapshot that receives the binding.
+		// The owning controller publishes capture results in status.
 		contentObj.Object["spec"] = map[string]interface{}{
 			"deletionPolicy": contentDeletionPolicy,
 			"snapshotRef": map[string]interface{}{

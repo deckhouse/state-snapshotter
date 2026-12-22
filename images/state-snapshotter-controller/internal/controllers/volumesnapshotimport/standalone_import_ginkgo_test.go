@@ -78,3 +78,36 @@ var _ = Describe("a standalone imported VolumeSnapshot", func() {
 		Expect(contents.Items).To(BeEmpty())
 	})
 })
+
+var _ = DescribeTable("an imported VolumeSnapshot child inherits its parent's policy",
+	func(ctx SpecContext, policy string) {
+		parent := &storagev1alpha1.Snapshot{
+			Name: vsImportParentSnap, Namespace: vsImportNS, UID: vsImportParentUID,
+			Status: storagev1alpha1.SnapshotStatus{BoundSnapshotContentName: vsImportParentCont},
+		}
+		parentContent := &storagev1alpha1.SnapshotContent{
+			Name: vsImportParentCont, UID: vsImportParentCUID,
+			Spec: storagev1alpha1.SnapshotContentSpec{DeletionPolicy: policy},
+		}
+		vs := vsImportLeaf("")
+		unstructured.RemoveNestedField(vs.Object, "status", "boundSnapshotContentName")
+		c := fake.NewClientBuilder().WithScheme(vsImportScheme()).WithStatusSubresource(vs).WithObjects(parent, parentContent, vs).Build()
+		binder := &Controller{Client: c, APIReader: c}
+		req := vsImportRequest()
+		_, err := binder.Reconcile(ctx, req)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Get(ctx, req.NamespacedName, vs)).To(Succeed())
+		name, _, err := unstructured.NestedString(vs.Object, "status", "boundSnapshotContentName")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(name).NotTo(BeEmpty())
+		content := new(storagev1alpha1.SnapshotContent)
+		Expect(c.Get(ctx, client.ObjectKey{Name: name}, content)).To(Succeed())
+		Expect(content.Spec.DeletionPolicy).To(Equal(policy))
+		owner := metav1.GetControllerOf(content)
+		Expect(owner).NotTo(BeNil())
+		Expect(owner.UID).To(Equal(parentContent.UID))
+		Expect(owner.Name).To(Equal(parentContent.Name))
+	},
+	Entry("Delete", storagev1alpha1.SnapshotContentDeletionPolicyDelete),
+	Entry("Retain", storagev1alpha1.SnapshotContentDeletionPolicyRetain),
+)

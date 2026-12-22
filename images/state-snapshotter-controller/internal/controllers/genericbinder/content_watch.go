@@ -90,8 +90,7 @@ func (r *GenericSnapshotBinderController) mapBoundContentToSnapshots(snapshotGVK
 
 // mapParentContentToChildSnapshots returns a watch map function that, for a (parent) SnapshotContent change,
 // enqueues the child snapshots of childGVK that are waiting for that content to exist before they can resolve
-// their parent's SnapshotContent ownerRef (controllercommon.ResolveParentSnapshotContentOwnerRef in Step 2
-// of Reconcile).
+// their parent's SnapshotContent ownerRef through controllercommon.ResolveParentSnapshotContent.
 //
 // Why this watch exists (event-driven parent->child unblock): a child snapshot cannot create/own its own
 // SnapshotContent until the PARENT's SnapshotContent exists (the child's content ownerRef points at the

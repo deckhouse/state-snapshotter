@@ -4,13 +4,15 @@ date: "2026-xx-xx"
 summary: ""
 highlights: []
 
+breaking:
+  - "The default retention period after `Snapshot` deletion has decreased from `720h` (30 days) to `0s`, so cleanup now starts immediately. The `spec.settings.snapshotTtlAfterDelete` parameter in the `ModuleConfig` for `state-snapshotter` controls this period. If you have already set this parameter, your value remains unchanged. To retain data after deleting a `Snapshot`, set the parameter to the desired duration. Snapshots created before the upgrade keep their original retention period."
+  - "The `spec.deletionPolicy` field has been removed from `Snapshot`. The `snapshotTtlAfterDelete` setting now applies to all new snapshots in both `Capture` and `Import` modes."
 
 # Optional sections — delete rather than leave empty.
 # new_features: []
 # improvements: []
 # fixes: []
 # security: []
-# breaking: []
 # upgrade_notes: []
 # known_issues: []
 # docs: []

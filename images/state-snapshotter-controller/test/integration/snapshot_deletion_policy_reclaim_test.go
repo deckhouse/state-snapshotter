@@ -43,29 +43,21 @@ const reclaimTestHoldFinalizer = "test.state-snapshotter.deckhouse.io/hold"
 // Label("isolated"): the VolumeSnapshotContent CRD these specs need is left out of the shared suite on
 // purpose (see pr7InstallCSIClassAndContentCRDs).
 //
-// With spec.deletionPolicy=Delete, deleting the capture root must end with the physical reclaim of every
-// volume snapshot of the tree, and the client must not have to touch anything but the root. The chain is:
-// the root's deletion deletes the root content (instead of parking it under the ObjectKeeper's TTL); the
-// garbage collector deletes each child content once its owner is gone; each child content's own teardown
-// flips its VolumeSnapshotContent from Retain to Delete, stamps the CSI deletion annotation and deletes it.
-// envtest runs no garbage collector, so the one step in the middle is played by the spec: it deletes the
-// child content itself, after asserting that nothing below the root was reclaimed early.
-var _ = Describe("Integration: a Delete-policy capture root reclaims the volume snapshots of its tree", Serial, Ordered, Label("isolated"), func() {
+// Envtest runs neither the ObjectKeeper controller nor the garbage collector. The test
+// simulates TTL expiry and cascading deletion, then checks the controller's CSI cleanup.
+var _ = Describe("Integration: snapshot retention and CSI cleanup", Serial, Ordered, Label("isolated"), func() {
 	BeforeAll(func() {
 		pr7InstallCSIClassAndContentCRDs(context.Background())
 	})
 
-	It("deletes the root content with the root, and the child's teardown reclaims its VolumeSnapshotContent", func() {
+	It("reclaims a volume snapshot only after the retention period ends", func() {
 		ctx := context.Background()
 		ns := deletionPolicyNamespace(ctx, "ss-snap-delpolicy-reclaim-")
-		root := &storagev1alpha1.Snapshot{
-			ObjectMeta: metav1.ObjectMeta{Name: "root", Namespace: ns},
-			Spec:       storagev1alpha1.SnapshotSpec{DeletionPolicy: storagev1alpha1.SnapshotContentDeletionPolicyDelete},
-		}
+		root := &storagev1alpha1.Snapshot{Name: "root", Namespace: ns}
 		Expect(k8sClient.Create(ctx, root)).To(Succeed())
 		rootKey := client.ObjectKeyFromObject(root)
 		rootContent := waitDeletionPolicyRootReady(ctx, rootKey)
-		Expect(rootContent.Spec.DeletionPolicy).To(Equal(storagev1alpha1.SnapshotContentDeletionPolicyDelete))
+		Expect(rootContent.Spec.DeletionPolicy).To(Equal(storagev1alpha1.SnapshotContentDeletionPolicyRetain))
 
 		By("Creating the durable artifact of a volume node, pinned to Retain the way the tree keeps it")
 		vscName := "vsc-" + ns
@@ -102,7 +94,7 @@ var _ = Describe("Integration: a Delete-policy capture root reclaims the volume 
 				}},
 			},
 			Spec: storagev1alpha1.SnapshotContentSpec{
-				DeletionPolicy: storagev1alpha1.SnapshotContentDeletionPolicyDelete,
+				DeletionPolicy: rootContent.Spec.DeletionPolicy,
 				// The child's own snapshot is not part of this fixture; its absence only makes the content
 				// controller latch boundSnapshotDeleted and leave the seeded status alone.
 				SnapshotRef: integrationContentSnapshotRef(),
@@ -113,9 +105,10 @@ var _ = Describe("Integration: a Delete-policy capture root reclaims the volume 
 		DeferCleanup(func() {
 			_ = client.IgnoreNotFound(k8sClient.Delete(context.Background(), &storagev1alpha1.SnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: child.Name}}))
 		})
+		// Read directly after Create so cache lag cannot make the status patch fail with NotFound.
 		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			cur := &storagev1alpha1.SnapshotContent{}
-			if err := k8sClient.Get(ctx, childKey, cur); err != nil {
+			cur := new(storagev1alpha1.SnapshotContent)
+			if err := mgr.GetAPIReader().Get(ctx, childKey, cur); err != nil {
 				return err
 			}
 			base := cur.DeepCopy()
@@ -125,7 +118,7 @@ var _ = Describe("Integration: a Delete-policy capture root reclaims the volume 
 					APIVersion: "snapshot.storage.k8s.io/v1", Kind: snapshot.KindVolumeSnapshotContent, Name: vscName,
 				},
 			}
-			return k8sClient.Status().Patch(ctx, cur, client.MergeFrom(base))
+			return k8sClient.Status().Patch(ctx, cur, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		})).To(Succeed())
 		Eventually(func(g Gomega) {
 			cur := &storagev1alpha1.SnapshotContent{}
@@ -134,13 +127,21 @@ var _ = Describe("Integration: a Delete-policy capture root reclaims the volume 
 			g.Expect(cur.Status.Data).NotTo(BeNil())
 		}).WithTimeout(30 * time.Second).WithPolling(200 * time.Millisecond).Should(Succeed())
 
-		By("Deleting the root Snapshot, the only object the client deletes")
+		By("Deleting the root Snapshot while the keeper retains its content")
 		Expect(k8sClient.Delete(ctx, root)).To(Succeed())
+		contentKey := client.ObjectKeyFromObject(rootContent)
 		Eventually(func(g Gomega) {
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKey{Name: rootContent.Name}, &storagev1alpha1.SnapshotContent{}))).To(BeTrue(),
-				"a Delete root must take its content with it, not park it under the ObjectKeeper's TTL")
-			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, rootKey, &storagev1alpha1.Snapshot{}))).To(BeTrue())
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, rootKey, new(storagev1alpha1.Snapshot)))).To(BeTrue())
+			g.Expect(k8sClient.Get(ctx, contentKey, rootContent)).To(Succeed())
+			g.Expect(rootContent.Status.BoundSnapshotDeleted).To(BeTrue())
+			g.Expect(rootContent.DeletionTimestamp).To(BeNil())
 		}).WithTimeout(60 * time.Second).WithPolling(200 * time.Millisecond).Should(Succeed())
+
+		By("Deleting the root content as the garbage collector does after the keeper expires")
+		Expect(k8sClient.Delete(ctx, rootContent)).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, contentKey, new(storagev1alpha1.SnapshotContent)))
+		}).WithTimeout(60 * time.Second).WithPolling(200 * time.Millisecond).Should(BeTrue())
 
 		// Nothing below the root is reclaimed by the root's own teardown: each node reclaims its own artifact.
 		cur := &unstructured.Unstructured{}

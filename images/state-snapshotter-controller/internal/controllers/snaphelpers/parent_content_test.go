@@ -71,8 +71,8 @@ func TestResolveParentSnapshotContent(t *testing.T) {
 	if got.Name != "root-content" || got.Spec.DeletionPolicy != storagev1alpha1.SnapshotContentDeletionPolicyDelete {
 		t.Fatalf("bound parent: resolved %q with deletionPolicy %q", got.Name, got.Spec.DeletionPolicy)
 	}
-	ref, pending, err := ResolveParentSnapshotContentOwnerRef(ctx, c, childOf(root))
-	if err != nil || pending || ref == nil || ref.Name != "root-content" || ref.UID != rootContent.UID {
+	ref := SnapshotContentOwnerReference(got)
+	if ref.Name != "root-content" || ref.UID != rootContent.UID {
 		t.Fatalf("owner ref of a bound parent: ref=%v pending=%v err=%v", ref, pending, err)
 	}
 

@@ -410,10 +410,11 @@ Snapshot lifecycle is defined by immutability and retention of stored content af
 
 - **One-shot / immutable.** The spec is frozen at creation. `metadata.generation` never advances, and there is no
   re-capture.
-- **Retention after deletion.** After the Snapshot is deleted, its stored data is kept for the period set in the
-  [`snapshotTtlAfterDelete`](configuration.html#parameters-snapshotttlafterdelete) module parameter (30 days by
-  default) and then removed. The Snapshot can instead be created with `spec.deletionPolicy: Delete`, see
-  [Deletion policy](#deletion-policy).
+- **Retention after deletion.** The same setting applies to snapshots created in `Capture` and `Import` modes.
+  By default, cleanup starts as soon as you delete the Snapshot. To keep the manifests and volume snapshots for a week,
+  set the [`snapshotTtlAfterDelete`](configuration.html#parameters-snapshotttlafterdelete) module parameter to `168h`
+  before creating or importing the snapshot. The controller records the retention period when it creates the root
+  ObjectKeeper. Later changes leave that period unchanged.
 - **No background load.** The module captures only in response to explicit requests. It runs no continuous background
   capture; the only scheduled work is removing data whose retention period has expired.
 
@@ -425,36 +426,15 @@ Delete the root Snapshot to delete the whole snapshot tree:
 d8 snapshot delete my-namespace-snapshot -n my-app --wait
 ```
 
-With the `--wait` flag, the command waits until the module deletes the Snapshot and its tree. The module deletes the
-child nodes of the tree together with the root Snapshot. The stored data is kept for the period set in the
-`snapshotTtlAfterDelete` parameter, unless the Snapshot was created with `spec.deletionPolicy: Delete`. Do not delete
-the child nodes directly: they are protected as
-described in [Delete protection](#delete-protection).
+With `--wait`, the command waits for the module to delete the Snapshot and its child nodes.
+If retention is enabled, the retention period starts when the ObjectKeeper detects that the Snapshot is gone.
+The SnapshotContent and its data remain until that period expires.
+Do not delete child nodes directly. See [Delete protection](#delete-protection).
 
-### Deletion policy
-
-The `spec.deletionPolicy` field is set at creation and cannot be changed. It sets what deleting the Snapshot does:
-
-| Value | On deletion of the Snapshot |
-|---|---|
-| `Retain` (default) | The stored data is kept for the period set in the `snapshotTtlAfterDelete` parameter. Its volume snapshots keep occupying space on the storage for that period |
-| `Delete` | The stored data is deleted right away, and the volume snapshots the module created for it are deleted from the storage |
-
-Use `Delete` when the snapshot is copied out of the cluster, for example by a backup system, and the copy in the
-cluster is not needed after the export:
-
-```yaml
-apiVersion: state-snapshotter.deckhouse.io/v1alpha1
-kind: Snapshot
-metadata:
-  name: my-namespace-snapshot
-  namespace: my-app
-spec:
-  deletionPolicy: Delete
-```
-
-The field is accepted only in `Capture` mode: deleting an imported Snapshot always deletes the loaded data. A
-VolumeSnapshot you created in the namespace yourself keeps the deletion policy of its own class.
+Volume snapshots continue to use storage during the retention period. To disable retention for new snapshots,
+reset `snapshotTtlAfterDelete` to its default value of `0s`.
+The CSI driver completes volume snapshot deletion asynchronously.
+A VolumeSnapshot that existed before capture keeps the deletion policy of its own class.
 
 ### Delete protection
 

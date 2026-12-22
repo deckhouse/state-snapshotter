@@ -43,17 +43,10 @@ const (
 	DefaultTTLStr            = "10m"            // String representation for annotation
 	ConfigMapName            = consts.ConfigMapName
 
-	// DefaultSnapshotTTLAfterDelete is spec.ttl on the root ObjectKeeper (unified naming scheme: the root
-	// ObjectKeeper is nss-ok-*, retaining the nss-* snapshot content tree)
-	// when STATE_SNAPSHOTTER_SNAPSHOT_TTL_AFTER_DELETE is not set.
-	//
-	// Production default: 30 days (720h). This is the "recycle bin" retention window — how long the
-	// durable cluster-scoped SnapshotContent tree survives after its namespaced Snapshot is deleted, during
-	// which the captured data remains recoverable. Override per install with the snapshotTtlAfterDelete
-	// module parameter (env STATE_SNAPSHOTTER_SNAPSHOT_TTL_AFTER_DELETE). Keep this comfortably long: retained
-	// root content disappears once the window elapses, so a short value silently shrinks the recovery window.
-	DefaultSnapshotTTLAfterDelete = 30 * 24 * time.Hour // 720h
-	// EnvSnapshotTTLAfterDelete: optional override (Go duration, must be >0). Empty or invalid → default.
+	// DefaultSnapshotTTLAfterDelete disables data retention after deletion for new snapshots.
+	// Set snapshotTtlAfterDelete to a positive duration to enable retention.
+	DefaultSnapshotTTLAfterDelete time.Duration = 0
+	// EnvSnapshotTTLAfterDelete names the optional retention override. Zero disables retention.
 	EnvSnapshotTTLAfterDelete = "STATE_SNAPSHOTTER_SNAPSHOT_TTL_AFTER_DELETE"
 )
 
@@ -71,9 +64,8 @@ type Options struct {
 	DefaultTTL        time.Duration
 	DefaultTTLStr     string // String representation for annotation (e.g., "168h", "7d")
 
-	// SnapshotTTLAfterDelete: how long the durable root SnapshotContent tree is retained after its
-	// namespaced Snapshot is deleted (spec.ttl on the root ObjectKeeper, FollowObjectWithTTL mode).
-	// Resolved at startup: env override if >0, else built-in DefaultSnapshotTTLAfterDelete.
+	// SnapshotTTLAfterDelete sets how long new snapshots keep their data after deletion.
+	// Zero disables retention. Empty or invalid settings use [DefaultSnapshotTTLAfterDelete].
 	SnapshotTTLAfterDelete time.Duration
 }
 
@@ -120,13 +112,13 @@ func NewConfig() *Options {
 }
 
 func resolveSnapshotTTLAfterDelete() time.Duration {
-	if d, ok := positiveDurationFromEnv(EnvSnapshotTTLAfterDelete); ok {
+	if d, ok := nonNegativeDurationFromEnv(EnvSnapshotTTLAfterDelete); ok {
 		return d
 	}
 	return DefaultSnapshotTTLAfterDelete
 }
 
-func positiveDurationFromEnv(key string) (time.Duration, bool) {
+func nonNegativeDurationFromEnv(key string) (time.Duration, bool) {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return 0, false
@@ -136,7 +128,7 @@ func positiveDurationFromEnv(key string) (time.Duration, bool) {
 		log.Printf("Invalid %s (%q): %v", key, v, err)
 		return 0, false
 	}
-	if d <= 0 {
+	if d < 0 {
 		return 0, false
 	}
 	return d, true
