@@ -1,0 +1,26 @@
+date: "2026-12-23"
+
+summary: "After a `Snapshot` is deleted, data cleanup now starts immediately by default, `spec.deletionPolicy` is removed, support for Deckhouse Module v2 is added, and snapshots of other modules recover automatically after those modules are re-enabled."
+
+highlights:
+  - "Stored data is now deleted immediately by default when a `Snapshot` is deleted, and `spec.deletionPolicy` has been removed (see \"Breaking changes\")."
+  - "Added Deckhouse Module v2 support for managing the module configuration."
+  - "Fixed snapshots after disabling and re-enabling modules that register their own snapshot kinds."
+
+new_features:
+  - "Added support for the new Deckhouse module management mode (Module v2). In clusters with Module v2 enabled, the RBACv2 view and edit permissions for `state-snapshotter` now apply to the `Module` resource, so administrators can view and change the module configuration as usual. In clusters without Module v2, access to `ModuleConfig` works unchanged."
+
+fixes:
+  - "Snapshots of resources from other modules (for example, `virtualization`) now continue working automatically after those modules are disabled and enabled again. Previously, such snapshots stopped working until `state-snapshotter` was restarted."
+
+security:
+  - "Dependencies of the module components have been updated to versions that fix known security vulnerabilities."
+
+breaking:
+  - "The default retention period after `Snapshot` deletion has decreased from `720h` (30 days) to `0s`, so cleanup now starts immediately. The `spec.settings.snapshotTtlAfterDelete` parameter in the `ModuleConfig` for `state-snapshotter` controls this period. If you have already set this parameter, your value remains unchanged. To retain data after deleting a `Snapshot`, set the parameter to the desired duration. Snapshots created before the upgrade keep their original retention period."
+  - "The `spec.deletionPolicy` field has been removed from `Snapshot`. The `snapshotTtlAfterDelete` setting now applies to all new snapshots in both `Capture` and `Import` modes."
+  - "The `spec.settings.snapshotTtlAfterDelete` parameter in `ModuleConfig` is now validated when the configuration is saved: empty strings, negative durations, and unsupported units such as `7d` are no longer accepted. To disable retention after deletion, set `0s`; to enable it, specify a positive Go duration without spaces such as `24h` or `168h`."
+
+upgrade_notes:
+  - "If you want to keep stored data after deleting a `Snapshot`, set the desired duration in `spec.settings.snapshotTtlAfterDelete` in `ModuleConfig` (for example, `720h` or `168h`). If it currently contains an empty string or a value such as `7d`, replace it with `0s` or a valid Go duration."
+  - "Remove `spec.deletionPolicy` from any manifests, scripts, or automation that create `Snapshot` objects, otherwise creating those objects will be rejected after the upgrade."
