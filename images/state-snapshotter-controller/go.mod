@@ -3,7 +3,7 @@ module github.com/deckhouse/state-snapshotter/images/state-snapshotter-controlle
 go 1.27.5
 
 require (
-	github.com/deckhouse/sds-common-lib v0.32.0
+	github.com/deckhouse/sds-common-lib v0.32.2
 	github.com/deckhouse/state-snapshotter/api v0.0.0-00010101000000-000000000000
 	github.com/deckhouse/state-snapshotter/images/webhooks v0.0.0-00010101000000-000000000000
 	github.com/deckhouse/state-snapshotter/pkg/snapshotsdk v0.0.0-00010101000000-000000000000
