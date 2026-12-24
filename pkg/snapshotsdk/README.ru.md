@@ -965,8 +965,8 @@ return ctrl.Result{}, sdk.DomainCaptureStatus(adapter).
 durable-артефакт этого узла и отображение имени durable `VolumeSnapshotContent` в namespaced
 `VolumeSnapshot`, который его публикует. Дальше он:
 
-1. **Санитизирует под restore** (`transform.SanitizeForRestore`). Отбрасывается целиком: cluster-scoped
-   объекты и control-plane / snapshot-машинерия (kind'ы чекпоинта и запросов, CSI `VolumeSnapshot` и
+1. **Санитизирует под restore** (`transform.SanitizeForRestore`). Отбрасываются целиком: объекты без
+   неймспейса, `Namespace` группы core `v1`, даже если в нём указан `metadata.namespace`, и control-plane / snapshot-машинерия (kind'ы чекпоинта и запросов, CSI `VolumeSnapshot` и
    `VolumeSnapshotContent`, а также любой `*Snapshot` / `*SnapshotContent` — в этой системе это узлы
    дерева, а не восстанавливаемые прикладные объекты). Из того, что оставлено, вычищается: `uid`,
    `resourceVersion`, `generation`, таймстемпы, `managedFields`, `ownerReferences`, `status`,
@@ -1047,6 +1047,7 @@ durable-артефакт этого узла и отображение имен�
 | Отказ | Статус |
 |---|---|
 | `transform.ErrBadRequest` | `400` |
+| `transform.ErrUnavailable` | `503` |
 | `transform.ErrNotFound` или kubernetes-ошибка «не найдено» | `404` |
 | Kubernetes-ошибка «запрещено» — у привязанного контента обратная ссылка не называет адресованный узел | `403` |
 | `transform.ErrNotReady`, `transform.ErrContractViolation` | `409` |

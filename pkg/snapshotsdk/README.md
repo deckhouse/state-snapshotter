@@ -1000,8 +1000,8 @@ surfaces when somebody reads the data back.
 data-artifact bindings, and the map from a durable `VolumeSnapshotContent` name to the namespaced
 `VolumeSnapshot` that publishes it. It then:
 
-1. **Sanitizes for restore** (`transform.SanitizeForRestore`). Dropped outright: cluster-scoped objects
-   and control-plane / snapshot-machinery kinds (the checkpoint and request kinds, CSI `VolumeSnapshot`
+1. **Sanitizes for restore** (`transform.SanitizeForRestore`). Dropped outright: objects without a
+   namespace, a core `v1` `Namespace` even if it sets `metadata.namespace`, and control-plane / snapshot-machinery kinds (the checkpoint and request kinds, CSI `VolumeSnapshot`
    and `VolumeSnapshotContent`, and any `*Snapshot` / `*SnapshotContent` — in this system those are
    tree nodes, not restorable application objects). Stripped from what is kept: `uid`,
    `resourceVersion`, `generation`, the timestamps, `managedFields`, `ownerReferences`, `status`, the
@@ -1082,6 +1082,7 @@ client tell "not there" from "not ready, retry" from "you asked wrongly" by stat
 | Failure | Status |
 |---|---|
 | `transform.ErrBadRequest` | `400` |
+| `transform.ErrUnavailable` | `503` |
 | `transform.ErrNotFound`, or a Kubernetes not-found error | `404` |
 | A Kubernetes forbidden error — a bound content whose back-reference does not name the addressed node | `403` |
 | `transform.ErrNotReady`, `transform.ErrContractViolation` | `409` |

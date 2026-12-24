@@ -30,4 +30,5 @@ var (
 	ErrNotReady          = transform.ErrNotReady
 	ErrContractViolation = transform.ErrContractViolation
 	ErrBadRequest        = transform.ErrBadRequest
+	ErrUnavailable       = transform.ErrUnavailable
 )

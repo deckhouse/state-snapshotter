@@ -46,6 +46,8 @@ func HTTPStatusForError(err error) (status int, reason string) {
 		return http.StatusForbidden, "Forbidden"
 	case errors.Is(err, transform.ErrNotReady) || errors.Is(err, transform.ErrContractViolation):
 		return http.StatusConflict, "Conflict"
+	case errors.Is(err, transform.ErrUnavailable):
+		return http.StatusServiceUnavailable, "ServiceUnavailable"
 	default:
 		return http.StatusInternalServerError, "InternalError"
 	}

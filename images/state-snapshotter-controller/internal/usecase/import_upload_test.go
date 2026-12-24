@@ -122,7 +122,7 @@ func assertAggConflict(t *testing.T, err error, wantReason string) {
 func TestImportUpload_HappyPath_BoundSnapshot(t *testing.T) {
 	ctx := context.Background()
 	cl := uploadTestClient(t, importModeSnapshot(true), importContent())
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	child := UploadChildRef{APIVersion: storagev1alpha1.SchemeGroupVersion.String(), Kind: "Snapshot", Name: "child"}
 	cpName, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t, child))
@@ -177,7 +177,7 @@ func TestImportUpload_HappyPath_BoundSnapshot(t *testing.T) {
 func TestImportUpload_409UntilBound(t *testing.T) {
 	ctx := context.Background()
 	cl := uploadTestClient(t, importModeSnapshot(false))
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	child := UploadChildRef{APIVersion: storagev1alpha1.SchemeGroupVersion.String(), Kind: "Snapshot", Name: "child"}
 	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t, child))
@@ -207,7 +207,7 @@ func TestImportUpload_BackRefMismatch(t *testing.T) {
 	content := importContent()
 	content.Spec.SnapshotRef.Name = "other-snap" // back-ref aims at a different Snapshot
 	cl := uploadTestClient(t, importModeSnapshot(true), content)
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t))
 	assertAggStatus(t, err, http.StatusForbidden)
@@ -224,7 +224,7 @@ func TestImportUpload_BackRefMismatch(t *testing.T) {
 func TestImportUpload_BoundContentMissing(t *testing.T) {
 	ctx := context.Background()
 	cl := uploadTestClient(t, importModeSnapshot(true)) // bound name set, but no content object exists
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t))
 	assertAggStatus(t, err, http.StatusNotFound)
 }
@@ -234,7 +234,7 @@ func TestImportUpload_BoundContentMissing(t *testing.T) {
 func TestImportUpload_Idempotent(t *testing.T) {
 	ctx := context.Background()
 	cl := uploadTestClient(t, importModeSnapshot(true), importContent())
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	body := uploadPayload(t)
 	first, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, body)
@@ -272,7 +272,7 @@ func TestImportUpload_RejectsNonImportMode(t *testing.T) {
 	// A Snapshot with no spec.mode is a live-capture snapshot — upload must be refused before the bind gate.
 	snap := &storagev1alpha1.Snapshot{ObjectMeta: metav1.ObjectMeta{Name: testSnapName, Namespace: testSnapNS, UID: "u"}}
 	cl := uploadTestClient(t, snap)
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t))
 	assertAggStatus(t, err, http.StatusConflict)
@@ -281,7 +281,7 @@ func TestImportUpload_RejectsNonImportMode(t *testing.T) {
 func TestImportUpload_RejectsBadPayload(t *testing.T) {
 	ctx := context.Background()
 	cl := uploadTestClient(t, importModeSnapshot(true), importContent())
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 	gvk := coreSnapshotGVK()
 
 	// manifests missing.
@@ -304,7 +304,7 @@ func TestImportUpload_RejectsBadPayload(t *testing.T) {
 func TestImportUpload_NotFound(t *testing.T) {
 	ctx := context.Background()
 	cl := uploadTestClient(t)
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, "missing", uploadPayload(t))
 	assertAggStatus(t, err, http.StatusNotFound)
 }
@@ -316,7 +316,7 @@ func TestUploadToContent_HappyPath(t *testing.T) {
 	ctx := context.Background()
 	content := importContent()
 	cl := uploadTestClient(t, importModeSnapshot(true), content)
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	manifests, _ := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "cm", "namespace": testSnapNS}}})
 	cpName, err := svc.UploadToContent(ctx, content, manifests)
@@ -342,7 +342,7 @@ func TestUploadToContent_MissingSnapshotRefUID(t *testing.T) {
 	content := importContent()
 	content.Spec.SnapshotRef.UID = ""
 	cl := uploadTestClient(t, content)
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
 	manifests, _ := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "cm", "namespace": testSnapNS}}})
 	_, err := svc.UploadToContent(ctx, content, manifests)
@@ -379,7 +379,7 @@ func TestUploadToContent_RefusedContent(t *testing.T) {
 			}
 			cl := uploadTestClient(t, objs...)
 
-			_, err := NewImportUploadService(cl).UploadToContent(ctx, content, []byte(`[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"}}]`))
+			_, err := NewImportUploadService(cl, NewKindScopes(testDiscovery())).UploadToContent(ctx, content, []byte(`[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"}}]`))
 			assertAggConflict(t, err, "Conflict")
 			list := &ssv1alpha1.ManifestCheckpointList{}
 			if err := cl.List(ctx, list); err != nil {
@@ -401,7 +401,7 @@ func TestUploadToContent_Repeat(t *testing.T) {
 			ctx := context.Background()
 			content := importContent()
 			cl := uploadTestClient(t, importModeSnapshot(true), content)
-			svc := NewImportUploadService(cl)
+			svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 			name, err := svc.UploadToContent(ctx, content, []byte(first))
 			if err != nil {
 				t.Fatalf("first upload: %v", err)
@@ -427,6 +427,90 @@ func TestUploadToContent_Repeat(t *testing.T) {
 	}
 }
 
+// TestImportUpload_ManifestScopes pins which manifests both upload layers refuse as not belonging to a
+// namespace snapshot, and that a refusal names the node and the object and writes nothing.
+func TestImportUpload_ManifestScopes(t *testing.T) {
+	const (
+		ns  = `{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"captured-elsewhere"}}`
+		crb = `"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding"`
+	)
+	for _, tc := range []struct {
+		name      string
+		manifests string
+		leaf      bool
+		status    int
+		message   []string
+	}{
+		{name: "namespace of another name", manifests: `[` + ns + `]`},
+		{name: "kind not served", manifests: `[{"apiVersion":"absent.io/v1","kind":"Widget","metadata":{"name":"w"}}]`},
+		{name: "two namespaces", manifests: `[` + ns + `,` + ns + `]`, status: http.StatusBadRequest,
+			message: []string{"Namespace", `"captured-elsewhere"`, "at most one"}},
+		{name: "namespace with a namespace", manifests: `[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"x","namespace":"x"}}]`,
+			status: http.StatusBadRequest, message: []string{"Namespace", `"x"`, "metadata.namespace"}},
+		{name: "namespace in a leaf", manifests: `[` + ns + `]`, leaf: true, status: http.StatusBadRequest,
+			message: []string{"VolumeSnapshot", "only allowed in the manifests of a Snapshot"}},
+		{name: "cluster-scoped", manifests: `[{` + crb + `,"metadata":{"name":"admin"}}]`, status: http.StatusBadRequest,
+			message: []string{"ClusterRoleBinding", `"admin"`, "cluster-scoped"}},
+		{name: "cluster-scoped with a namespace", manifests: `[{` + crb + `,"metadata":{"name":"admin","namespace":"x"}}]`,
+			status: http.StatusBadRequest, message: []string{"ClusterRoleBinding", `"admin"`, "cluster-scoped"}},
+		{name: "cluster-scoped in a retired version", manifests: `[{"apiVersion":"rbac.authorization.k8s.io/v1beta1","kind":"ClusterRoleBinding","metadata":{"name":"admin","namespace":"x"}}]`,
+			status: http.StatusBadRequest, message: []string{"ClusterRoleBinding", `"admin"`, "cluster-scoped"}},
+		{name: "malformed apiVersion", manifests: `[{"apiVersion":"../v1","kind":"Widget","metadata":{"name":"w"}}]`,
+			status: http.StatusBadRequest, message: []string{"valid apiVersion"}},
+		{name: "cluster-scoped behind another case", manifests: `[{` + crb + `,"Kind":"ConfigMap","APIVersion":"v1","metadata":{"name":"admin"}}]`,
+			status: http.StatusBadRequest, message: []string{"ClusterRoleBinding"}},
+		{name: "list", manifests: `[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"l"},"items":[{` + crb + `}]}]`,
+			status: http.StatusBadRequest, message: []string{"ConfigMap", `"l"`, "list"}},
+		{name: "no kind", manifests: `[{"apiVersion":"v1"}]`, status: http.StatusBadRequest, message: []string{"apiVersion and kind"}},
+		{name: "null element", manifests: `[null]`, status: http.StatusBadRequest, message: []string{"manifests[0]"}},
+		{name: "discovery failure", manifests: `[{"apiVersion":"broken.io/v1","kind":"Widget","metadata":{"name":"w"}}]`,
+			status: http.StatusServiceUnavailable, message: []string{"Widget", `"w"`, "retry"}},
+	} {
+		for _, layer := range []string{"snapshot", "content"} {
+			if tc.leaf && layer == "snapshot" {
+				continue
+			}
+			t.Run(tc.name+"/"+layer, func(t *testing.T) {
+				ctx := context.Background()
+				content := importContent()
+				if tc.leaf {
+					content.Spec.SnapshotRef.APIVersion, content.Spec.SnapshotRef.Kind = "snapshot.storage.k8s.io/v1", "VolumeSnapshot"
+				}
+				cl := uploadTestClient(t, importModeSnapshot(true), content)
+				svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
+
+				var err error
+				if layer == "snapshot" {
+					body := `{"manifests":` + tc.manifests + `,"childRefs":[{"apiVersion":"v1","kind":"Snapshot","name":"child"}]}`
+					_, err = svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, []byte(body))
+				} else {
+					_, err = svc.UploadToContent(ctx, content, []byte(tc.manifests))
+				}
+				if tc.status == 0 {
+					if err != nil {
+						t.Fatalf("must be accepted, got %v", err)
+					}
+					return
+				}
+				assertAggStatus(t, err, tc.status)
+				for _, want := range append(tc.message, testSnapNS+"/"+testSnapName) {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("message %q must contain %q", err, want)
+					}
+				}
+				list := &ssv1alpha1.ManifestCheckpointList{}
+				if err := cl.List(ctx, list); err != nil || len(list.Items) != 0 {
+					t.Fatalf("a refused upload must not leave a ManifestCheckpoint, got %d, %v", len(list.Items), err)
+				}
+				snap := &storagev1alpha1.Snapshot{}
+				if err := cl.Get(ctx, client.ObjectKey{Namespace: testSnapNS, Name: testSnapName}, snap); err != nil || len(snap.Status.ChildrenSnapshotRefs) != 0 {
+					t.Fatalf("a refused upload must not record children, got %v, %v", snap.Status.ChildrenSnapshotRefs, err)
+				}
+			})
+		}
+	}
+}
+
 // TestUploadToContent_Concurrent runs a whole second upload inside the first one, at every write the first
 // one makes. The same manifests must succeed for both, other ones only for the upload that got there first,
 // and the stored manifests must stay readable and belong to the winner.
@@ -446,7 +530,7 @@ func TestUploadToContent_Concurrent(t *testing.T) {
 						return
 					}
 					ran = true
-					_, innerErr = NewImportUploadService(base).UploadToContent(ctx, content, []byte(inner))
+					_, innerErr = NewImportUploadService(base, NewKindScopes(testDiscovery())).UploadToContent(ctx, content, []byte(inner))
 				}
 				cl := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -464,7 +548,7 @@ func TestUploadToContent_Concurrent(t *testing.T) {
 					},
 				})
 
-				name, outerErr := NewImportUploadService(cl).UploadToContent(ctx, content, []byte(outer))
+				name, outerErr := NewImportUploadService(cl, NewKindScopes(testDiscovery())).UploadToContent(ctx, content, []byte(outer))
 				if !ran {
 					t.Fatal("the second upload did not run")
 				}
@@ -533,7 +617,7 @@ func TestImportUpload_LeafSkipsChildrenStatusWriteUnderConflict(t *testing.T) {
 			},
 		}).
 		Build()
-	svc := NewImportUploadService(cl)
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 	gvk := coreSnapshotGVK()
 
 	// Leaf (empty childRefs): no status write, so the status-owner conflict never fires and the bound

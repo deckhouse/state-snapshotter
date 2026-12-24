@@ -10,9 +10,11 @@ highlights: []
 fixes:
   - "Uploading manifests to the `SnapshotContent` of a snapshot in `Capture` mode is now rejected with `409`. Previously the request succeeded and left an unused `ManifestCheckpoint`."
   - "Uploading manifests to an imported snapshot node that already has other manifests is now rejected with `409`. Previously the request succeeded, but the stored manifests did not change. A retry with the same manifests still succeeds."
-# security: []
+security:
+  - "Uploading cluster-scoped objects, such as `ClusterRoleBinding`, to an imported snapshot is now rejected with `400`, even if the object sets `metadata.namespace`. One `Namespace` in the root `Snapshot` node is still accepted. Such objects in archives uploaded earlier are left out of the manifests prepared for restore, with a warning in the controller log. The same applies to an object of an archive that has an `items` list, and to an object of a captured snapshot whose `items` contain a cluster-scoped object."
 # breaking: []
-# upgrade_notes: []
+upgrade_notes:
+  - "Reading manifests prepared for restore from an imported snapshot now fails with `409` if the cluster does not serve the kind of an object in it. Snapshots captured in the same cluster are not affected. Install the module or the CRD that provides the kind and repeat the request."
 # known_issues: []
 # docs: []
 # dependencies:

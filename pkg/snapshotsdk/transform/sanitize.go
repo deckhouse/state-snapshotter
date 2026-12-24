@@ -48,10 +48,10 @@ var controlPlaneExactKinds = map[string]struct{}{
 	"VolumeSnapshotContent":          {},
 }
 
-// isControlPlaneKind reports whether a kind is snapshot-machinery / control-plane and therefore
+// IsControlPlaneKind reports whether a kind is snapshot-machinery / control-plane and therefore
 // excluded from restore output. Any *Snapshot / *SnapshotContent kind (domain snapshot CRs) is
 // excluded too: in this system those are snapshot tree nodes, not restorable application objects.
-func isControlPlaneKind(kind string) bool {
+func IsControlPlaneKind(kind string) bool {
 	if _, ok := controlPlaneExactKinds[kind]; ok {
 		return true
 	}
@@ -62,7 +62,8 @@ func isControlPlaneKind(kind string) bool {
 //
 // keep=false when the object must be dropped from restore output:
 //   - cluster-scoped objects (no namespace) — namespace restore compiler is namespaced-only (MVP);
-//   - control-plane / snapshot-machinery kinds (see isControlPlaneKind).
+//   - a core v1 Namespace, even one that claims a metadata.namespace;
+//   - control-plane / snapshot-machinery kinds (see IsControlPlaneKind).
 //
 // For kept (namespaced) objects it removes runtime metadata, status, kind-specific server fields,
 // and rewrites metadata.namespace to targetNamespace.
@@ -77,7 +78,10 @@ func isControlPlaneKind(kind string) bool {
 // nothing is recognised as moved, and references that were supposed to follow the content silently stop
 // following it.
 func SanitizeForRestore(obj unstructured.Unstructured, sourceNamespace, targetNamespace string) (unstructured.Unstructured, bool) {
-	if isControlPlaneKind(obj.GetKind()) {
+	if IsControlPlaneKind(obj.GetKind()) {
+		return unstructured.Unstructured{}, false
+	}
+	if obj.GetKind() == "Namespace" && obj.GetAPIVersion() == "v1" {
 		return unstructured.Unstructured{}, false
 	}
 	// Cluster-scoped objects carry no namespace in the captured manifest (MCP keeps the original

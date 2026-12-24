@@ -305,3 +305,39 @@ func TestReconstructManifestCheckpoint_ResumesInterrupted(t *testing.T) {
 		t.Fatalf("stored manifests are not readable: %d, %v", len(objs), err)
 	}
 }
+
+// TestIsCapturedCheckpoint_ReleasedVersions reads checkpoints as released versions created them. The labels
+// are written out on purpose: snapshots taken before an upgrade must stay captured ones after it, so the
+// keys must not change together with the constants.
+func TestIsCapturedCheckpoint_ReleasedVersions(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		metadata string
+		captured bool
+	}{
+		{"captured by v0.1.x", `"labels":{"state-snapshotter.deckhouse.io/source-namespace":"app","state-snapshotter.deckhouse.io/source-request":"mcr-1"}`, true},
+		{"captured by v1.0.0 to v1.2.0", `"labels":{"state-snapshotter.deckhouse.io/source-request":"mcr-1","state-snapshotter.deckhouse.io/source-request-namespace":"app"}`, true},
+		{"imported by v0.1.7", `"labels":{"state-snapshotter.deckhouse.io/source-namespace":"app","state-snapshotter.deckhouse.io/reconstructed":"true"}`, false},
+		{"imported by v1.0.0 to v1.2.0", `"labels":{"state-snapshotter.deckhouse.io/reconstructed":"true"}`, false},
+		{"both labels", `"labels":{"state-snapshotter.deckhouse.io/source-request":"mcr-1","state-snapshotter.deckhouse.io/reconstructed":"true"}`, false},
+		{"no labels", `"labels":{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := &ssv1alpha1.ManifestCheckpoint{}
+			if err := json.Unmarshal([]byte(`{"metadata":{"name":"mcp-old",`+tc.metadata+`}}`), cp); err != nil {
+				t.Fatal(err)
+			}
+			c := newReconstructClient(t)
+			if err := c.Create(ctx, cp); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := IsCapturedCheckpoint(ctx, c, "mcp-old"); err != nil || got != tc.captured {
+				t.Fatalf("captured = %t, %v, want %t", got, err, tc.captured)
+			}
+		})
+	}
+	if got, err := IsCapturedCheckpoint(ctx, newReconstructClient(t), "mcp-missing"); err != nil || got {
+		t.Fatalf("a missing checkpoint: captured = %t, %v", got, err)
+	}
+}

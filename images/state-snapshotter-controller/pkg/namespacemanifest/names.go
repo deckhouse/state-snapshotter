@@ -48,6 +48,10 @@ func ManifestCaptureRequestObjectKeeperName(uid types.UID) string {
 	return names.ObjectKeeperName(uid)
 }
 
+// SourceRequestLabelKey names the ManifestCaptureRequest a ManifestCheckpoint was captured for. Only the
+// capture executor sets it, so it tells a captured checkpoint from one built from an uploaded archive.
+const SourceRequestLabelKey = "state-snapshotter.deckhouse.io/source-request"
+
 // GenerateManifestCheckpointNameFromUID returns the deterministic ManifestCheckpoint name for a
 // ManifestCaptureRequest UID (unified scheme, see api/names). Single SSOT with the checkpoint
 // controller.

@@ -64,6 +64,22 @@ func ReconstructedManifestCheckpointName(importUID types.UID, nodeID string) str
 	return namespacemanifest.CheckpointNamePrefix + hex.EncodeToString(h[:8])
 }
 
+// IsCapturedCheckpoint reports whether the checkpoint holds manifests captured in this cluster rather than
+// uploaded ones. A checkpoint that does not say so, or does not exist, is not taken for a captured one.
+func IsCapturedCheckpoint(ctx context.Context, reader client.Reader, name string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	cp := &storagev1alpha1.ManifestCheckpoint{}
+	if err := reader.Get(ctx, types.NamespacedName{Name: name}, cp); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get ManifestCheckpoint %s: %w", name, err)
+	}
+	return cp.Labels[namespacemanifest.SourceRequestLabelKey] != "" && cp.Labels[ReconstructedManifestCheckpointLabelKey] == "", nil
+}
+
 // DeleteReconstructedManifestCheckpoint best-effort deletes the deterministically-named per-node
 // ManifestCheckpoint that the import upload reconstructed for the import snapshot identified by importUID
 // (its chunks cascade via ownerRef). Since bind-first the reconstructed MCP is born owned by its

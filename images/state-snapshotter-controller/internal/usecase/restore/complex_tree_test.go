@@ -207,7 +207,7 @@ func newServiceWithDelegate(t *testing.T, objs []client.Object, delegate DomainS
 	cl := fake.NewClientBuilder().WithScheme(complexTreeScheme()).WithObjects(objs...).Build()
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
-	return NewService(cl, arch, delegate, isDemoSnapshotKind)
+	return NewService(cl, arch, delegate, isDemoSnapshotKind, testKindScopes, log)
 }
 
 func decodeObjects(t *testing.T, raw []byte) []map[string]interface{} {
@@ -380,7 +380,7 @@ func TestBuildManifestsWithDataRestoration_NoDelegateFailsClosed(t *testing.T) {
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
 	// isDomainKind set, but no delegate wired.
-	svc := NewService(cl, arch, nil, isDemoSnapshotKind)
+	svc := NewService(cl, arch, nil, isDemoSnapshotKind, testKindScopes, log)
 	_, err := svc.BuildManifestsWithDataRestoration(context.Background(), Options{
 		SnapshotName: "app", SnapshotNamespace: "source-ns",
 	})
@@ -510,7 +510,7 @@ func TestBuildManifestsWithDataRestoration_DelegatesVolumeNodes(t *testing.T) {
 	cl := fake.NewClientBuilder().WithScheme(complexTreeScheme()).WithObjects(objs...).Build()
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
-	svc := NewService(cl, arch, delegate, isOutOfProcessRestoreKind(t))
+	svc := NewService(cl, arch, delegate, isOutOfProcessRestoreKind(t), testKindScopes, log)
 
 	out, err := svc.BuildManifestsWithDataRestoration(context.Background(), Options{
 		SnapshotName: "app", SnapshotNamespace: "source-ns",
@@ -562,7 +562,7 @@ func TestBuildManifestsWithDataRestoration_VolumeNodeDelegateErrorFailsClosed(t 
 	cl := fake.NewClientBuilder().WithScheme(complexTreeScheme()).WithObjects(objs...).Build()
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
-	svc := NewService(cl, arch, delegate, isOutOfProcessRestoreKind(t))
+	svc := NewService(cl, arch, delegate, isOutOfProcessRestoreKind(t), testKindScopes, log)
 
 	out, err := svc.BuildManifestsWithDataRestoration(context.Background(), Options{
 		SnapshotName: "app", SnapshotNamespace: "source-ns",
@@ -593,7 +593,7 @@ func TestBuildManifestsWithDataRestoration_VolumeNodeNoDelegateFailsClosed(t *te
 	cl := fake.NewClientBuilder().WithScheme(complexTreeScheme()).WithObjects(objs...).Build()
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
-	svc := NewService(cl, arch, nil, isOutOfProcessRestoreKind(t))
+	svc := NewService(cl, arch, nil, isOutOfProcessRestoreKind(t), testKindScopes, log)
 
 	_, err := svc.BuildManifestsWithDataRestoration(context.Background(), Options{
 		SnapshotName: "app", SnapshotNamespace: "source-ns",

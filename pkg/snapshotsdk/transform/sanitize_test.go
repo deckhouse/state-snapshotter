@@ -90,6 +90,24 @@ func TestSanitizeForRestore_DropsClusterScoped(t *testing.T) {
 	}
 }
 
+// A server that sets the node namespace on every object before compiling must not turn the captured
+// Namespace into a namespaced object that is emitted.
+func TestSanitizeForRestore_DropsNamespace(t *testing.T) {
+	for _, metadata := range []map[string]interface{}{{"name": "x"}, {"name": "x", "namespace": "x"}} {
+		ns := unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "v1", "kind": "Namespace", "metadata": metadata}}
+		out, err := CompileNodeManifests(NodeRestoreInput{CapturedManifests: []unstructured.Unstructured{ns}, NodeNamespace: "restore-ns"})
+		if err != nil || len(out) != 0 {
+			t.Fatalf("Namespace with metadata %v must be dropped, got %v, %v", metadata, out, err)
+		}
+	}
+	other := unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "example.io/v1", "kind": "Namespace", "metadata": map[string]interface{}{"name": "x", "namespace": "x"},
+	}}
+	if _, keep := SanitizeForRestore(other, "", "restore-ns"); !keep {
+		t.Fatal("a namespaced kind of another group must be kept")
+	}
+}
+
 func TestSanitizeForRestore_DropsControlPlaneKinds(t *testing.T) {
 	for _, kind := range []string{"VolumeSnapshot", "VolumeSnapshotContent", "VolumeRestoreRequest", "Snapshot", "SnapshotContent", "DemoVirtualDiskSnapshot"} {
 		obj := unstructured.Unstructured{Object: map[string]interface{}{

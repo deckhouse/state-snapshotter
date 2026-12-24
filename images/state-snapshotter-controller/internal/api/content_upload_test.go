@@ -47,7 +47,7 @@ func newContentUploadServer(t *testing.T, cl client.Client) *httptest.Server {
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
 	agg := usecase.NewAggregatedNamespaceManifests(cl, arch, nil)
-	importUpload := usecase.NewImportUploadService(cl)
+	importUpload := usecase.NewImportUploadService(cl, allNamespaced)
 	rh := NewRestoreHandler(cl, nil, log, agg, importUpload)
 	mux := http.NewServeMux()
 	rh.SetupRoutes(mux)

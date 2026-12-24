@@ -54,7 +54,7 @@ func FuzzSanitizeForRestore(f *testing.F) {
 			return
 		}
 
-		if isControlPlaneKind(out.GetKind()) {
+		if IsControlPlaneKind(out.GetKind()) {
 			t.Fatalf("control-plane kind %q was not dropped", out.GetKind())
 		}
 		if origNS == "" {

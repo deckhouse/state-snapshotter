@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -86,7 +87,7 @@ var _ = Describe("Integration: standalone VolumeSnapshot import", Serial, Ordere
 		}}
 		manifests, err := json.Marshal([]interface{}{source})
 		Expect(err).NotTo(HaveOccurred())
-		_, err = usecase.NewImportUploadService(direct).UploadToContent(ctx, content, manifests)
+		_, err = usecase.NewImportUploadService(direct, usecase.NewKindScopes(discovery.NewDiscoveryClientForConfigOrDie(cfg))).UploadToContent(ctx, content, manifests)
 		Expect(err).NotTo(HaveOccurred())
 		By("publishing the artifact produced by storage-foundation")
 		vsc := &unstructured.Unstructured{}

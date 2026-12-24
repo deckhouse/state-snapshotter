@@ -20,7 +20,7 @@ import "errors"
 
 // The restore failure vocabulary is part of the manifests-with-data-restoration wire contract: every
 // server of that subresource — the core compiler and every out-of-process domain facade — wraps its
-// failures in one of these four sentinels, and the shared status mapping turns them into the HTTP status
+// failures in one of these sentinels, and the shared status mapping turns them into the HTTP status
 // a client sees. Defining them here rather than per server is what makes "the same failure answers the
 // same way on every group" checkable instead of aspirational: a facade that invents its own error
 // silently degrades to 500 and clients cannot tell a not-yet-ready snapshot from a broken one.
@@ -39,4 +39,7 @@ var (
 	ErrContractViolation = errors.New("contract violation")
 	// ErrBadRequest is a malformed or self-contradictory request (400), decided before any cluster read.
 	ErrBadRequest = errors.New("bad request")
+	// ErrUnavailable is a temporary failure of something the answer depends on (503): the same request may
+	// succeed later, and nothing is known to be wrong with the snapshot.
+	ErrUnavailable = errors.New("temporarily unavailable")
 )

@@ -63,7 +63,7 @@ import (
 // the MCR is namespaced, so both the request name and its namespace are required to build the reconcile
 // key. The name label already existed; the namespace label is added for the reverse lookup.
 const (
-	labelKeySourceRequest          = "state-snapshotter.deckhouse.io/source-request"
+	labelKeySourceRequest          = namespacemanifest.SourceRequestLabelKey
 	labelKeySourceRequestNamespace = "state-snapshotter.deckhouse.io/source-request-namespace"
 )
 

@@ -38,6 +38,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/deckhouse/sds-common-lib/logger"
@@ -129,7 +130,7 @@ func aggregatedManifestsIntegrationStartServer() *httptest.Server {
 	arch := usecase.NewArchiveService(k8sClient, k8sClient, log)
 	agg := usecase.NewAggregatedNamespaceManifests(k8sClient, arch, nil)
 	ah := api.NewArchiveHandler(k8sClient, arch, log)
-	rs := restore.NewService(k8sClient, arch, nil, nil)
+	rs := restore.NewService(k8sClient, arch, nil, nil, usecase.NewKindScopes(discovery.NewDiscoveryClientForConfigOrDie(cfg)), log)
 	rh := api.NewRestoreHandler(k8sClient, rs, log, agg, nil)
 	mux := http.NewServeMux()
 	ah.SetupRoutes(mux)

@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -57,6 +58,7 @@ import (
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/controllers"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/controllers/volumesnapshotimport"
 	deckhousev1alpha1 "github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/deckhouseio/v1alpha1"
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/usecase"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/config"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/csdregistry"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/kubutils"
@@ -561,6 +563,12 @@ func main() {
 		cancel() // Ensure cleanup before exit
 		os.Exit(1)
 	}
+	discoveryClient, err := discovery.NewDiscoveryClientForConfigAndClient(kConfig, httpClient)
+	if err != nil {
+		mainLog.Error("unable to create discovery client for API server", logger.Err(err))
+		cancel() // Ensure cleanup before exit
+		os.Exit(1)
+	}
 	directClient, err := client.New(kConfig, client.Options{
 		Scheme: fullScheme,
 		Mapper: mapper,
@@ -598,7 +606,7 @@ func main() {
 	isOutOfProcessDomainKind := func(kind string) bool {
 		return unifiedbootstrap.IsOutOfProcessDomainSnapshotKind(graphRegProvider.Current(), kind)
 	}
-	apiServer := api.NewServer(apiAddr, directClient, directClient, log, graphRegProvider, domainRestoreClient, isOutOfProcessDomainKind, apiTLSCertFile, apiTLSKeyFile)
+	apiServer := api.NewServer(apiAddr, directClient, directClient, log, graphRegProvider, domainRestoreClient, isOutOfProcessDomainKind, usecase.NewKindScopes(discoveryClient), apiTLSCertFile, apiTLSKeyFile)
 
 	mainLog.Info("starting state-snapshotter-controller", "apiAddr", apiAddr)
 

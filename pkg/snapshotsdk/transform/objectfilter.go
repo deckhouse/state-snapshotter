@@ -35,10 +35,7 @@ import (
 func FilterSingleObject(objects []unstructured.Unstructured, opts Options, subject string) ([]unstructured.Unstructured, error) {
 	matches := make([]unstructured.Unstructured, 0, 1)
 	for i := range objects {
-		if objects[i].GetKind() != opts.FilterKind || objects[i].GetName() != opts.FilterName {
-			continue
-		}
-		if opts.FilterAPIVersion != "" && !apiVersionMatches(objects[i].GetAPIVersion(), opts.FilterAPIVersion) {
+		if !MatchesFilter(&objects[i], opts) {
 			continue
 		}
 		matches = append(matches, objects[i])
@@ -52,6 +49,12 @@ func FilterSingleObject(objects []unstructured.Unstructured, opts Options, subje
 	default:
 		return nil, ambiguousFilterError(matches, opts)
 	}
+}
+
+// MatchesFilter reports whether the object filter of opts addresses obj.
+func MatchesFilter(obj *unstructured.Unstructured, opts Options) bool {
+	return obj.GetKind() == opts.FilterKind && obj.GetName() == opts.FilterName &&
+		(opts.FilterAPIVersion == "" || apiVersionMatches(obj.GetAPIVersion(), opts.FilterAPIVersion))
 }
 
 // apiVersionMatches reports whether an object's apiVersion satisfies the FilterAPIVersion, which may be a

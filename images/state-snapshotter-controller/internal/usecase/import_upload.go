@@ -95,11 +95,13 @@ type UploadChildRef struct {
 // unchanged. Errors are AggregatedStatusError so the HTTP layer maps them to Kubernetes Status responses.
 type ImportUploadService struct {
 	client client.Client
+	scopes KindScopes
 }
 
-// NewImportUploadService creates an ImportUploadService backed by a writing client.
-func NewImportUploadService(c client.Client) *ImportUploadService {
-	return &ImportUploadService{client: c}
+// NewImportUploadService creates an ImportUploadService backed by a writing client. scopes tells
+// cluster-scoped kinds, which an upload must not carry, from namespaced ones.
+func NewImportUploadService(c client.Client, scopes KindScopes) *ImportUploadService {
+	return &ImportUploadService{client: c, scopes: scopes}
 }
 
 // Upload is the NAMESPACED layer: it persists one node's direct-children refs for the snapshot CR
@@ -149,6 +151,9 @@ func (s *ImportUploadService) Upload(ctx context.Context, snapshotGVK schema.Gro
 	if uid == "" {
 		return "", NewAggregatedStatusError(http.StatusConflict, "Conflict", "target snapshot has no UID yet")
 	}
+	if err := s.verifyManifestScopes(ctx, snapshotGVK, namespace, name, manifests); err != nil {
+		return "", err
+	}
 
 	// childRefs is a snapshot-layer attribute: the CR owner records it on its own status regardless of bind
 	// (idempotent, skip-if-equal). A node with no children makes this a no-op.
@@ -183,7 +188,7 @@ func (s *ImportUploadService) Upload(ctx context.Context, snapshotGVK schema.Gro
 		return "", err
 	}
 
-	return s.UploadToContent(ctx, content, manifests)
+	return s.uploadToContent(ctx, content, manifests)
 }
 
 // UploadToContent is the CLUSTER-SCOPED, content-addressed layer: given a SnapshotContent (which exists by
@@ -195,6 +200,17 @@ func (s *ImportUploadService) Upload(ctx context.Context, snapshotGVK schema.Gro
 // response may send the same manifests again. Other manifests are refused with 409 once a checkpoint is
 // written, and so is any upload into a content whose snapshot is not in import mode.
 func (s *ImportUploadService) UploadToContent(ctx context.Context, content *storagev1alpha1.SnapshotContent, manifests []byte) (string, error) {
+	if content != nil && content.Spec.SnapshotRef != nil {
+		ref := content.Spec.SnapshotRef
+		if err := s.verifyManifestScopes(ctx, schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind), ref.Namespace, ref.Name, manifests); err != nil {
+			return "", err
+		}
+	}
+	return s.uploadToContent(ctx, content, manifests)
+}
+
+// uploadToContent is UploadToContent for manifests whose scopes are already verified.
+func (s *ImportUploadService) uploadToContent(ctx context.Context, content *storagev1alpha1.SnapshotContent, manifests []byte) (string, error) {
 	if content == nil {
 		return "", NewAggregatedStatusError(http.StatusInternalServerError, "InternalError", "nil SnapshotContent")
 	}
@@ -227,6 +243,59 @@ func (s *ImportUploadService) UploadToContent(ctx context.Context, content *stor
 		return "", classifyReconstructError(err)
 	}
 	return checkpointName, nil
+}
+
+// verifyManifestScopes refuses manifests a namespace snapshot cannot hold: objects of cluster-scoped kinds,
+// whatever metadata.namespace they claim, and lists, whose items a client would apply. The one exception is
+// the Namespace that capture puts into the node of a core Snapshot. Its name may differ from the namespace
+// of the snapshot, because an archive can be imported into another one.
+//
+// A kind the cluster does not serve is accepted, so that an archive can be moved before the module that owns
+// the kind is installed. Restore checks it again.
+func (s *ImportUploadService) verifyManifestScopes(ctx context.Context, node schema.GroupVersionKind, namespace, name string, manifests []byte) error {
+	refuse := func(format string, args ...interface{}) error {
+		return NewAggregatedStatusError(http.StatusBadRequest, "BadRequest",
+			fmt.Sprintf("%s %s/%s: ", node.Kind, namespace, name)+fmt.Sprintf(format, args...))
+	}
+	// Maps, not a struct: the field names must match exactly, as they do for whoever reads the manifests.
+	var objects []map[string]interface{}
+	if err := json.Unmarshal(manifests, &objects); err != nil {
+		return refuse("manifests must be a JSON array of objects: %v", err)
+	}
+	lookup := s.scopes()
+	namespaces := 0
+	for i := range objects {
+		obj := &unstructured.Unstructured{Object: objects[i]}
+		subject := fmt.Sprintf("manifests[%d] %s %s %q", i, obj.GetAPIVersion(), obj.GetKind(), obj.GetName())
+		gv, err := schema.ParseGroupVersion(obj.GetAPIVersion())
+		if err != nil || !validGroupVersion(gv) || obj.GetKind() == "" {
+			return refuse("%s must set a valid apiVersion and kind", subject)
+		}
+		if obj.IsList() {
+			return refuse("%s is a list, upload its items as separate manifests", subject)
+		}
+		if IsNamespaceObject(obj) {
+			namespaces++
+			switch {
+			case node.Group != storagev1alpha1.SchemeGroupVersion.Group || node.Kind != "Snapshot":
+				return refuse("%s is only allowed in the manifests of a Snapshot", subject)
+			case obj.GetNamespace() != "":
+				return refuse("%s must not set metadata.namespace", subject)
+			case namespaces > 1:
+				return refuse("%s is not the only Namespace, at most one is allowed", subject)
+			}
+			continue
+		}
+		scope, err := lookup(ctx, gv.WithKind(obj.GetKind()))
+		if err != nil {
+			return NewAggregatedStatusError(http.StatusServiceUnavailable, "ServiceUnavailable",
+				fmt.Sprintf("%s %s/%s: cannot check %s, retry later: %v", node.Kind, namespace, name, subject, err))
+		}
+		if scope == KindClusterScoped {
+			return refuse("%s is cluster-scoped, a namespace snapshot cannot contain it", subject)
+		}
+	}
+	return nil
 }
 
 // verifyContentAcceptsUpload refuses an upload that could never become the manifests of the content: its

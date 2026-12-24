@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -49,13 +50,20 @@ func coreSnapshotScheme() *runtime.Scheme {
 	return scheme
 }
 
+// allNamespaced serves every kind as a namespaced one: scopes are not what this package tests.
+func allNamespaced() usecase.KindScopeLookup {
+	return func(context.Context, schema.GroupVersionKind) (usecase.KindScope, error) {
+		return usecase.KindNamespaced, nil
+	}
+}
+
 func newCoreSnapshotServer(t *testing.T, cl client.Client) *httptest.Server {
 	t.Helper()
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
 	agg := usecase.NewAggregatedNamespaceManifests(cl, arch, nil)
-	rs := restore.NewService(cl, arch, nil, nil)
-	importUpload := usecase.NewImportUploadService(cl)
+	rs := restore.NewService(cl, arch, nil, nil, allNamespaced, log)
+	importUpload := usecase.NewImportUploadService(cl, allNamespaced)
 	rh := NewRestoreHandler(cl, rs, log, agg, importUpload)
 	mux := http.NewServeMux()
 	rh.SetupRoutes(mux)

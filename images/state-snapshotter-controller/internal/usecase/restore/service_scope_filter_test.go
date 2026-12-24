@@ -56,6 +56,10 @@ func newRootNodeService(t *testing.T, objects []map[string]interface{}, childRef
 	})
 }
 
+func readyCondition() metav1.Condition {
+	return metav1.Condition{Type: snapshot.ConditionReady, Status: metav1.ConditionTrue, Reason: snapshot.ReasonCompleted}
+}
+
 // newRootNodeServiceReady is newRootNodeService with an explicit root Snapshot Ready condition, so
 // degraded-root (Ready=False) scope=node cases can reuse the same MCP/content plumbing. The bound
 // SnapshotContent stays Ready — only the root Snapshot's own Ready condition varies.
@@ -105,7 +109,7 @@ func newRootNodeServiceReady(t *testing.T, objects []map[string]interface{}, chi
 
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(chunk, mcp, content, snap).Build()
 	arch := usecase.NewArchiveService(cl, cl, log)
-	return NewService(cl, arch, nil, nil)
+	return NewService(cl, arch, nil, nil, testKindScopes, log)
 }
 
 func cm(name string) map[string]interface{} {

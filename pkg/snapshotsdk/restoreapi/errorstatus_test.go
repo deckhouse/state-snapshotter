@@ -46,6 +46,7 @@ func TestHTTPStatusForError(t *testing.T) {
 		wantStatus int
 		wantReason string
 	}{
+		{name: "unavailable", err: fmt.Errorf("%w: discovery", transform.ErrUnavailable), wantStatus: http.StatusServiceUnavailable, wantReason: "ServiceUnavailable"},
 		{name: "bad request", err: fmt.Errorf("%w: unknown scope", transform.ErrBadRequest), wantStatus: http.StatusBadRequest, wantReason: "BadRequest"},
 		{name: "not found", err: fmt.Errorf("%w: snapshot ns/snap", transform.ErrNotFound), wantStatus: http.StatusNotFound, wantReason: "NotFound"},
 		{name: "apierrors not found", err: apierrors.NewNotFound(schema.GroupResource{Resource: "snapshots"}, "snap"), wantStatus: http.StatusNotFound, wantReason: "NotFound"},

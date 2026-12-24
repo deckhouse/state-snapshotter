@@ -64,7 +64,7 @@ func newVolumeLegRestoreService(t *testing.T) *Service {
 	cl := newVolumeLegRestoreCluster(t)
 	log := logger.NewNop()
 	arch := usecase.NewArchiveService(cl, cl, log)
-	return NewService(cl, arch, nil, nil)
+	return NewService(cl, arch, nil, nil, testKindScopes, log)
 }
 
 // newVolumeLegRestoreCluster seeds a namespace root "snap"/source-ns with two legs — a ConfigMap in its
@@ -453,7 +453,7 @@ func TestBuildManifestsWithDataRestoration_DelegatedVolumeLegKeepsTheWireFormat(
 	arch := usecase.NewArchiveService(cl, cl, log)
 
 	owner := &volumeNodeOwnerFacade{reader: cl, core: usecase.NewAggregatedNamespaceManifests(cl, arch, nil)}
-	svc := NewService(cl, arch, owner, isOutOfProcessRestoreKind(t))
+	svc := NewService(cl, arch, owner, isOutOfProcessRestoreKind(t), testKindScopes, log)
 
 	out, err := svc.BuildManifestsWithDataRestoration(context.Background(), volumeLegRestoreOptions())
 	if err != nil {

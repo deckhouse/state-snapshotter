@@ -924,6 +924,18 @@ first download the snapshot, load it into the required namespace and read it the
 separately either. `PersistentVolumeClaim.spec.dataSourceRef` carries no namespace, so the PVC looks for the referenced
 VolumeSnapshot in its own namespace, while the VolumeSnapshot stays in the snapshot's namespace.
 
+The response contains only objects of namespaced kinds. If an archive uploaded earlier contains an extra Namespace or an
+object of a cluster-scoped kind, the module leaves it out and writes a warning to the `state-snapshotter` controller log.
+If the cluster does not serve the kind of an object in an imported node, the request fails with `409`, and the message
+names the kind and its group. Install the module or the CRD that provides the kind and repeat the request. For a
+snapshot captured in this cluster such an object is returned, and a warning is written to the controller log.
+
+An object of an imported node that has an `items` list is left out with a warning, because a client may apply its items
+as separate objects. For a snapshot captured in this cluster such an object is returned. The only exception is an object
+whose `items` contain a Kubernetes object of a cluster-scoped kind, with `apiVersion`, `kind` and `metadata`: the whole
+object is left out with a warning. In a typed list, such as ClusterRoleBindingList, the items may omit `apiVersion` and
+`kind`: they are taken from the list. References to objects and other data in `items` do not affect the result.
+
 The response is a plain JSON array of objects, not a `List` object or a YAML stream. The client must process the
 array elements and apply them itself instead of passing the whole response body directly to `apply -f -`.
 
@@ -990,6 +1002,13 @@ The request body must meet the following requirements:
 
 - The `manifests` field is required. Its value is the JSON array that `manifests-download` returned for this node. If
   the field is missing, `null` or of another type, the request is rejected with `400`.
+- The manifests must describe objects of namespaced kinds. An object of a cluster-scoped kind, such as
+  ClusterRoleBinding, is rejected with `400` even if it sets `metadata.namespace`, and so is an object with an `items`
+  list. The only exception is one `v1` Namespace without `metadata.namespace` in a Snapshot node: `manifests-download`
+  returns it, and its name may differ from the target namespace. The error names the node and the object.
+- A kind that the target cluster does not serve is accepted, so an archive can be uploaded before the module or the CRD
+  that provides the kind is installed. The prepared manifests of the imported snapshot cannot be read until then, see
+  [Errors and retries](#errors-and-retries).
 - The `childRefs` field contains references to direct child nodes only. Each reference contains `apiVersion`, `kind` and
   `name`, and if any of these fields is missing, the request is rejected with `400`. The reference carries no namespace:
   child nodes are in the snapshot's namespace. For a node without child nodes, the list is empty.
@@ -1030,15 +1049,15 @@ documentation.
 
 | Code | When it is returned | What to do |
 |---|---|---|
-| `400` | A malformed upload request body or an invalid request parameter | Fix the body or the request parameters |
+| `400` | A malformed upload request body, an object that a namespace snapshot cannot contain, or an invalid request parameter | Fix the body or the request parameters |
 | `403` | Insufficient rights, a wrong HTTP method or a mistake in the address. Also returned when a node references a SnapshotContent that does not reference the node back | Check the method, the address and the role bindings. If the cause is an inconsistent SnapshotContent reference, retrying will not help |
 | `404` | No object with the specified name exists in the namespace | Check the namespace and the object name |
 | `405` | A wrong HTTP method from a caller that has rights for both methods. Reads use `GET`, uploads use `POST` | Fix the method |
-| `409` | The node is not ready for the operation yet, or there is a state conflict. Possible causes: the SnapshotContent is not bound yet, the object is not in `Import` mode, the node's stored manifests are not readable yet, one object appears twice in the node's manifests, other manifests are already uploaded for the node. Before the SnapshotContent is bound, an upload returns `reason: ImportContentNotBound` and a read returns `reason: Conflict` | For temporary unavailability, retry with a delay within a bounded period, then fail. If the object is not in `Import`, create a new object in that mode. Duplicate objects or incorrect stored manifests require a new import with corrected content: stored manifests cannot be replaced. A retry with the same manifests succeeds |
+| `409` | The node is not ready for the operation yet, or there is a state conflict. Possible causes: the SnapshotContent is not bound yet, the object is not in `Import` mode, the node's stored manifests are not readable yet, one object appears twice in the node's manifests, other manifests are already uploaded for the node, an imported node contains a kind that the cluster does not serve. Before the SnapshotContent is bound, an upload returns `reason: ImportContentNotBound` and a read returns `reason: Conflict` | For temporary unavailability, retry with a delay within a bounded period, then fail. If the object is not in `Import`, create a new object in that mode. Duplicate objects or incorrect stored manifests require a new import with corrected content: stored manifests cannot be replaced. A retry with the same manifests succeeds |
 | `413` | The upload request body exceeds 64 MiB | JSON whitespace can be removed without changing the content. If the body still exceeds the limit, fail the operation. Do not remove manifests or split one node's upload across requests |
 | `500` | An internal error of the module while serving the request, with `reason: InternalError` | Retry the request with a delay. If the error repeats, check the logs of the `state-snapshotter` controller |
 | `502` | Only for VolumeSnapshot nodes and nodes of other modules: the module serving the node got no response from the `state-snapshotter` aggregated API | Retry the request with a delay |
-| `503` | The aggregated API is temporarily not serving requests: the module is starting, restarting, or has not loaded its snapshot registry yet | Retry the request with a delay |
+| `503` | The aggregated API is temporarily not serving requests: the module is starting, restarting, or has not loaded its snapshot registry yet. Also returned when the module could not find out whether the kind of an object in an imported node is namespaced | Retry the request with a delay |
 
 A mistake in the address or the HTTP method usually returns `403`, not `404` or `405`. Rights are granted on specific
 subresources in specific API groups and are checked by URL before the request is routed. The HTTP method is checked as
