@@ -3,7 +3,7 @@ module github.com/deckhouse/state-snapshotter/images/webhooks
 go 1.27.5
 
 require (
-	github.com/deckhouse/sds-common-lib v0.32.2
+	github.com/deckhouse/sds-common-lib v0.32.3
 	github.com/deckhouse/state-snapshotter/api v0.0.0-00010101000000-000000000000
 	github.com/slok/kubewebhook/v2 v2.7.0
 	k8s.io/api v0.37.4
