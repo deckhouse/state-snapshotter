@@ -17,8 +17,14 @@ limitations under the License.
 package usecase
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -29,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/deckhouse/state-snapshotter/api/names"
 	ssv1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/namespacemanifest"
 )
@@ -238,5 +245,63 @@ func TestReconstructedNameStableAndUnique(t *testing.T) {
 	}
 	if a == ReconstructedManifestCheckpointName(types.UID("uid-2"), "node-a") {
 		t.Fatal("different imports must produce different names")
+	}
+}
+
+// TestReconstructManifestCheckpoint_ResumesInterrupted pins that an upload interrupted before the status write
+// is finished by the same manifests, and that the published chunk info describes the stored bytes even if they
+// were compressed differently.
+func TestReconstructManifestCheckpoint_ResumesInterrupted(t *testing.T) {
+	ctx := context.Background()
+	c := newReconstructClient(t)
+	raw := sampleManifests(t)
+	const name = "mcp-resumed"
+	cp := &ssv1alpha1.ManifestCheckpoint{ObjectMeta: metav1.ObjectMeta{Name: name, UID: "uid-resumed"}}
+	if err := c.Create(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	var objects []json.RawMessage
+	if err := json.Unmarshal(raw, &objects); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.NoCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	if err := c.Create(ctx, &ssv1alpha1.ManifestCheckpointContentChunk{
+		ObjectMeta: metav1.ObjectMeta{Name: names.ChunkName(cp.UID, 0)},
+		Spec: ssv1alpha1.ManifestCheckpointContentChunkSpec{
+			CheckpointName: name, Data: base64.StdEncoding.EncodeToString(buf.Bytes()), Checksum: hex.EncodeToString(sum[:]), ObjectsCount: len(objects),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ReconstructManifestCheckpoint(ctx, c, name, nil, []byte(`[]`)); !errors.Is(err, errOtherManifestsStored) {
+		t.Fatalf("other manifests: got %v, want errOtherManifestsStored", err)
+	}
+	if err := ReconstructManifestCheckpoint(ctx, c, name, nil, raw); err != nil {
+		t.Fatalf("the same manifests: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, cp); err != nil {
+		t.Fatal(err)
+	}
+	if size := int64(buf.Len()); cp.Status.TotalSizeBytes != size || cp.Status.Chunks[0].SizeBytes != size {
+		t.Fatalf("size = %d, %d, want the stored %d", cp.Status.TotalSizeBytes, cp.Status.Chunks[0].SizeBytes, size)
+	}
+	if objs, err := CollectReconstructedManifestObjects(ctx, c, cp); err != nil || len(objs) != len(objects) {
+		t.Fatalf("stored manifests are not readable: %d, %v", len(objs), err)
 	}
 }

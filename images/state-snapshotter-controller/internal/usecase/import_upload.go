@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/storage/v1alpha1"
+	ssv1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
 )
 
 // ReasonImportContentNotBound is the canonical status.reason of the 409 the NAMESPACED upload
@@ -189,8 +191,9 @@ func (s *ImportUploadService) Upload(ctx context.Context, snapshotGVK schema.Gro
 // and returns the checkpoint name. manifests is a JSON array (this node's own manifests, no childRefs).
 //
 // The checkpoint name is derived from the content's spec.snapshotRef.uid so it matches the aggregator's
-// ReconstructedManifestCheckpointName(owner.UID) projection. It is idempotent: an already-Ready checkpoint
-// is left untouched.
+// ReconstructedManifestCheckpointName(owner.UID) projection. It is idempotent: a client that lost the
+// response may send the same manifests again. Other manifests are refused with 409 once a checkpoint is
+// written, and so is any upload into a content whose snapshot is not in import mode.
 func (s *ImportUploadService) UploadToContent(ctx context.Context, content *storagev1alpha1.SnapshotContent, manifests []byte) (string, error) {
 	if content == nil {
 		return "", NewAggregatedStatusError(http.StatusInternalServerError, "InternalError", "nil SnapshotContent")
@@ -204,6 +207,10 @@ func (s *ImportUploadService) UploadToContent(ctx context.Context, content *stor
 			fmt.Sprintf("SnapshotContent %q has no spec.snapshotRef.uid to key the reconstructed ManifestCheckpoint", content.Name))
 	}
 	snapshotUID := content.Spec.SnapshotRef.UID
+
+	if err := s.verifyContentAcceptsUpload(ctx, content); err != nil {
+		return "", err
+	}
 
 	// The MCP is born owned by the SnapshotContent (bind-first guarantees the content exists), so it is
 	// GC-safe immediately — no ObjectKeeper backstop and no aggregator re-parent needed.
@@ -220,6 +227,46 @@ func (s *ImportUploadService) UploadToContent(ctx context.Context, content *stor
 		return "", classifyReconstructError(err)
 	}
 	return checkpointName, nil
+}
+
+// verifyContentAcceptsUpload refuses an upload that could never become the manifests of the content: its
+// snapshot is captured rather than imported, or the content already names another checkpoint, or names the
+// uploaded one and it is gone.
+func (s *ImportUploadService) verifyContentAcceptsUpload(ctx context.Context, content *storagev1alpha1.SnapshotContent) error {
+	conflict := func(format string, args ...interface{}) error {
+		return NewAggregatedStatusError(http.StatusConflict, "Conflict", fmt.Sprintf(format, args...))
+	}
+	ref := content.Spec.SnapshotRef
+	owner := &unstructured.Unstructured{}
+	owner.SetGroupVersionKind(schema.FromAPIVersionAndKind(ref.APIVersion, ref.Kind))
+	if err := s.client.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, owner); err != nil {
+		if apierrors.IsNotFound(err) {
+			return conflict("%s %s/%s of SnapshotContent %q not found: refusing manifests upload", ref.Kind, ref.Namespace, ref.Name, content.Name)
+		}
+		return fmt.Errorf("get %s %s/%s of SnapshotContent %q: %w", ref.Kind, ref.Namespace, ref.Name, content.Name, err)
+	}
+	if owner.GetUID() != ref.UID {
+		return conflict("%s %s/%s is not the snapshot SnapshotContent %q belongs to (UID %s, want %s): refusing manifests upload",
+			ref.Kind, ref.Namespace, ref.Name, content.Name, owner.GetUID(), ref.UID)
+	}
+	if !uploadTargetIsImportMode(owner) {
+		return conflict("%s %s/%s is not in import mode (spec.mode is not Import): refusing manifests upload", ref.Kind, ref.Namespace, ref.Name)
+	}
+
+	published := content.Status.ManifestCheckpointName
+	if published == "" {
+		return nil
+	}
+	if published != ReconstructedManifestCheckpointName(ref.UID, "") {
+		return conflict("SnapshotContent %q already has manifests (ManifestCheckpoint %s): refusing manifests upload", content.Name, published)
+	}
+	if err := s.client.Get(ctx, client.ObjectKey{Name: published}, &ssv1alpha1.ManifestCheckpoint{}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return conflict("ManifestCheckpoint %s of SnapshotContent %q is gone: refusing to replace it", published, content.Name)
+		}
+		return fmt.Errorf("get ManifestCheckpoint %s: %w", published, err)
+	}
+	return nil
 }
 
 // writeChildrenSnapshotRefs sets status.childrenSnapshotRefs on the import CR from the uploaded child
@@ -326,8 +373,12 @@ func validateUploadChildRefs(childRefs []UploadChildRef) error {
 	return nil
 }
 
-// classifyReconstructError maps a malformed-manifests reconstruction error to 400 and everything else to 500.
+// classifyReconstructError maps a malformed-manifests reconstruction error to 400, manifests other than the
+// stored ones to 409, and everything else to 500.
 func classifyReconstructError(err error) error {
+	if errors.Is(err, errOtherManifestsStored) {
+		return NewAggregatedStatusError(http.StatusConflict, "Conflict", err.Error())
+	}
 	if strings.Contains(err.Error(), "not a JSON array") {
 		return NewAggregatedStatusError(http.StatusBadRequest, "BadRequest", err.Error())
 	}

@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -86,9 +87,10 @@ func DeleteReconstructedManifestCheckpoint(ctx context.Context, c client.Client,
 // import). The produced object is byte-for-byte readable by the restore loader / ArchiveService, so a
 // pre-provisioned SnapshotContent that references it restores exactly like a captured one.
 //
-// It is idempotent: an already-Ready checkpoint is left untouched; chunk creation tolerates
-// AlreadyExists. ownerRefs anchor the checkpoint for GC (the owning SnapshotContent, set from birth since
-// bind-first guarantees the content exists at upload time).
+// It is idempotent: an already-Ready checkpoint is left untouched, and errOtherManifestsStored is returned
+// if it, or a chunk of an unfinished or concurrent upload, holds other manifests. ownerRefs anchor the checkpoint
+// for GC (the owning SnapshotContent, set from birth since bind-first guarantees the content exists at upload
+// time).
 func ReconstructManifestCheckpoint(
 	ctx context.Context,
 	c client.Client,
@@ -96,20 +98,20 @@ func ReconstructManifestCheckpoint(
 	ownerRefs []metav1.OwnerReference,
 	rawManifests []byte,
 ) error {
-	existing := &storagev1alpha1.ManifestCheckpoint{}
-	if err := c.Get(ctx, types.NamespacedName{Name: checkpointName}, existing); err == nil {
-		if meta.IsStatusConditionTrue(existing.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady) {
-			// Idempotent: an already-Ready checkpoint's content and ownerRefs are left untouched (a repeat
-			// upload must not re-write it).
-			return nil
-		}
-	} else if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("get ManifestCheckpoint %s: %w", checkpointName, err)
-	}
-
 	var objects []json.RawMessage
 	if err := json.Unmarshal(rawManifests, &objects); err != nil {
 		return fmt.Errorf("manifests for %s are not a JSON array: %w", checkpointName, err)
+	}
+
+	existing := &storagev1alpha1.ManifestCheckpoint{}
+	if err := c.Get(ctx, types.NamespacedName{Name: checkpointName}, existing); err == nil {
+		// Idempotent: an already-Ready checkpoint's content and ownerRefs are left untouched (a repeat
+		// upload must not re-write it).
+		if ready, err := checkStoredManifests(ctx, c, existing, objects); ready || err != nil {
+			return err
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get ManifestCheckpoint %s: %w", checkpointName, err)
 	}
 
 	// Provenance note: unlike capture-path MCPs (which carry the source-request label pointing at the
@@ -132,6 +134,10 @@ func ReconstructManifestCheckpoint(
 	if err := c.Get(ctx, types.NamespacedName{Name: checkpointName}, cp); err != nil {
 		return fmt.Errorf("get reconstructed ManifestCheckpoint %s: %w", checkpointName, err)
 	}
+	// A concurrent upload may have finished since the first read.
+	if ready, err := checkStoredManifests(ctx, c, cp, objects); ready || err != nil {
+		return err
+	}
 
 	infos, totalObjects, totalSize, err := writeReconstructedChunks(ctx, c, checkpointName, cp.UID, objects)
 	if err != nil {
@@ -148,9 +154,73 @@ func ReconstructManifestCheckpoint(
 		Message: fmt.Sprintf("Reconstructed from import with %d chunk(s), %d object(s)", len(infos), totalObjects),
 	})
 	if err := c.Status().Update(ctx, cp); err != nil {
+		if apierrors.IsConflict(err) {
+			// A concurrent upload published first: this one succeeds only if the manifests are the same.
+			current := &storagev1alpha1.ManifestCheckpoint{}
+			if getErr := c.Get(ctx, types.NamespacedName{Name: checkpointName}, current); getErr != nil {
+				return fmt.Errorf("get ManifestCheckpoint %s: %w", checkpointName, getErr)
+			}
+			if ready, checkErr := checkStoredManifests(ctx, c, current, objects); ready || checkErr != nil {
+				return checkErr
+			}
+		}
 		return fmt.Errorf("update reconstructed ManifestCheckpoint %s status: %w", checkpointName, err)
 	}
 	return nil
+}
+
+// errOtherManifestsStored is returned for an upload of manifests other than the stored ones.
+var errOtherManifestsStored = errors.New("other manifests are already uploaded")
+
+// checkStoredManifests reports whether the checkpoint is already Ready, and fails with
+// errOtherManifestsStored if a Ready one holds manifests other than objects.
+func checkStoredManifests(ctx context.Context, reader client.Reader, checkpoint *storagev1alpha1.ManifestCheckpoint, objects []json.RawMessage) (bool, error) {
+	if !meta.IsStatusConditionTrue(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady) {
+		return false, nil
+	}
+	same, err := storedManifestsEqual(ctx, reader, checkpoint, objects)
+	if err != nil {
+		return true, err
+	}
+	if !same {
+		return true, fmt.Errorf("%w: ManifestCheckpoint %s", errOtherManifestsStored, checkpoint.Name)
+	}
+	return true, nil
+}
+
+// storedManifestsEqual reports whether the checkpoint holds exactly these objects in this order. Whitespace
+// does not matter: the writer compacts the JSON the same way.
+func storedManifestsEqual(ctx context.Context, reader client.Reader, checkpoint *storagev1alpha1.ManifestCheckpoint, objects []json.RawMessage) (bool, error) {
+	stored := make([]json.RawMessage, 0, len(objects))
+	for _, info := range sortedChunks(checkpoint) {
+		chunk := &storagev1alpha1.ManifestCheckpointContentChunk{}
+		if err := reader.Get(ctx, types.NamespacedName{Name: info.Name}, chunk); err != nil {
+			return false, fmt.Errorf("get ManifestCheckpoint chunk %s: %w", info.Name, err)
+		}
+		raws, err := decodeReconstructedChunkRaw(chunk.Spec.Data, info.Checksum, info.Name)
+		if err != nil {
+			return false, err
+		}
+		stored = append(stored, raws...)
+	}
+	if len(stored) != len(objects) {
+		return false, nil
+	}
+	have, err := json.Marshal(stored)
+	if err != nil {
+		return false, fmt.Errorf("marshal the stored manifests of %s: %w", checkpoint.Name, err)
+	}
+	want, err := json.Marshal(objects)
+	if err != nil {
+		return false, fmt.Errorf("marshal the uploaded manifests for %s: %w", checkpoint.Name, err)
+	}
+	return bytes.Equal(have, want), nil
+}
+
+func sortedChunks(checkpoint *storagev1alpha1.ManifestCheckpoint) []storagev1alpha1.ChunkInfo {
+	chunks := slices.Clone(checkpoint.Status.Chunks)
+	sort.Slice(chunks, func(i, j int) bool { return chunks[i].Index < chunks[j].Index })
+	return chunks
 }
 
 // writeReconstructedChunks splits objects into size-bounded canonical chunks
@@ -185,6 +255,7 @@ func writeReconstructedChunks(
 		encoded := base64.StdEncoding.EncodeToString(gz)
 		sum := sha256.Sum256(gz)
 		checksum := hex.EncodeToString(sum[:])
+		size := int64(len(gz))
 		// Chunk name keyed by the reconstructed ManifestCheckpoint UID (unified scheme, see
 		// api/names). Recorded in ChunkInfo.Name and read back from there.
 		chunkName := names.ChunkName(checkpointUID, index)
@@ -208,20 +279,52 @@ func writeReconstructedChunks(
 				Checksum:       checksum,
 			},
 		}
-		if err := c.Create(ctx, chunk); err != nil && !apierrors.IsAlreadyExists(err) {
-			return nil, 0, 0, fmt.Errorf("create chunk %s: %w", chunkName, err)
+		if err := c.Create(ctx, chunk); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				return nil, 0, 0, fmt.Errorf("create chunk %s: %w", chunkName, err)
+			}
+			// Left by an interrupted upload or written by a concurrent one. Chunks are written in order, so
+			// of two different uploads only one gets past the first chunk they differ in.
+			if checksum, size, err = verifyExistingChunk(ctx, c, chunkName, payload); err != nil {
+				return nil, 0, 0, err
+			}
 		}
 		infos = append(infos, storagev1alpha1.ChunkInfo{
 			Name:         chunkName,
 			Index:        index,
 			ObjectsCount: len(group),
-			SizeBytes:    int64(len(gz)),
+			SizeBytes:    size,
 			Checksum:     checksum,
 		})
 		totalObjects += len(group)
-		totalSize += int64(len(gz))
+		totalSize += size
 	}
 	return infos, totalObjects, totalSize, nil
+}
+
+// verifyExistingChunk fails with errOtherManifestsStored unless the stored chunk holds payload, and returns
+// the checksum and the compressed size it is stored with: another gzip version may have written it.
+func verifyExistingChunk(ctx context.Context, reader client.Reader, name string, payload []byte) (string, int64, error) {
+	chunk := &storagev1alpha1.ManifestCheckpointContentChunk{}
+	if err := reader.Get(ctx, types.NamespacedName{Name: name}, chunk); err != nil {
+		return "", 0, fmt.Errorf("get existing chunk %s: %w", name, err)
+	}
+	raws, err := decodeReconstructedChunkRaw(chunk.Spec.Data, chunk.Spec.Checksum, name)
+	if err != nil {
+		return "", 0, err
+	}
+	stored, err := json.Marshal(raws)
+	if err != nil {
+		return "", 0, fmt.Errorf("marshal the stored chunk %s: %w", name, err)
+	}
+	if !bytes.Equal(stored, payload) {
+		return "", 0, fmt.Errorf("%w: chunk %s", errOtherManifestsStored, name)
+	}
+	gz, err := base64.StdEncoding.DecodeString(chunk.Spec.Data)
+	if err != nil {
+		return "", 0, fmt.Errorf("decode the stored chunk %s: %w", name, err)
+	}
+	return chunk.Spec.Checksum, int64(len(gz)), nil
 }
 
 // groupObjectsBySize greedily packs objects so each group's gzipped JSON array stays under
@@ -276,12 +379,8 @@ func gzipBytes(data []byte) ([]byte, error) {
 // a leaf carries so the published dataRef can target that PVC (matching the capture path); a dataRef that
 // targeted the VolumeSnapshot handle instead would make the restore compiler emit a data-less PVC.
 func CollectReconstructedManifestObjects(ctx context.Context, reader client.Reader, checkpoint *storagev1alpha1.ManifestCheckpoint) ([]unstructured.Unstructured, error) {
-	chunks := make([]storagev1alpha1.ChunkInfo, len(checkpoint.Status.Chunks))
-	copy(chunks, checkpoint.Status.Chunks)
-	sort.Slice(chunks, func(i, j int) bool { return chunks[i].Index < chunks[j].Index })
-
 	out := make([]unstructured.Unstructured, 0, checkpoint.Status.TotalObjects)
-	for _, info := range chunks {
+	for _, info := range sortedChunks(checkpoint) {
 		chunk := &storagev1alpha1.ManifestCheckpointContentChunk{}
 		if err := reader.Get(ctx, types.NamespacedName{Name: info.Name}, chunk); err != nil {
 			return nil, fmt.Errorf("get ManifestCheckpoint chunk %s: %w", info.Name, err)
@@ -305,6 +404,23 @@ var ErrCorruptManifestChunk = errors.New("corrupt manifest checkpoint chunk")
 // produced on the import path (no legacy Key/Value handling), keeping it dependency-free of ArchiveService.
 // All failures wrap ErrCorruptManifestChunk: they are content faults, not retryable fetch errors.
 func decodeReconstructedChunk(encoded, expectedChecksum, chunkName string) ([]unstructured.Unstructured, error) {
+	raws, err := decodeReconstructedChunkRaw(encoded, expectedChecksum, chunkName)
+	if err != nil {
+		return nil, err
+	}
+	objects := make([]unstructured.Unstructured, 0, len(raws))
+	for i, raw := range raws {
+		m := map[string]interface{}{}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return nil, fmt.Errorf("%w: unmarshal object %d in chunk %s: %v", ErrCorruptManifestChunk, i, chunkName, err)
+		}
+		objects = append(objects, unstructured.Unstructured{Object: m})
+	}
+	return objects, nil
+}
+
+// decodeReconstructedChunkRaw is decodeReconstructedChunk that leaves the objects as raw JSON.
+func decodeReconstructedChunkRaw(encoded, expectedChecksum, chunkName string) ([]json.RawMessage, error) {
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode base64 chunk %s: %v", ErrCorruptManifestChunk, chunkName, err)
@@ -328,13 +444,5 @@ func decodeReconstructedChunk(encoded, expectedChecksum, chunkName string) ([]un
 	if err := json.Unmarshal(decompressed, &raws); err != nil {
 		return nil, fmt.Errorf("%w: unmarshal chunk %s as JSON array: %v", ErrCorruptManifestChunk, chunkName, err)
 	}
-	objects := make([]unstructured.Unstructured, 0, len(raws))
-	for i, raw := range raws {
-		m := map[string]interface{}{}
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return nil, fmt.Errorf("%w: unmarshal object %d in chunk %s: %v", ErrCorruptManifestChunk, i, chunkName, err)
-		}
-		objects = append(objects, unstructured.Unstructured{Object: m})
-	}
-	return objects, nil
+	return raws, nil
 }

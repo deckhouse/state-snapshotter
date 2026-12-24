@@ -7,7 +7,9 @@ highlights: []
 # Optional sections — delete rather than leave empty.
 # new_features: []
 # improvements: []
-# fixes: []
+fixes:
+  - "Uploading manifests to the `SnapshotContent` of a snapshot in `Capture` mode is now rejected with `409`. Previously the request succeeded and left an unused `ManifestCheckpoint`."
+  - "Uploading manifests to an imported snapshot node that already has other manifests is now rejected with `409`. Previously the request succeeded, but the stored manifests did not change. A retry with the same manifests still succeeds."
 # security: []
 # breaking: []
 # upgrade_notes: []

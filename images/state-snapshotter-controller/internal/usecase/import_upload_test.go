@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -103,14 +104,14 @@ func uploadPayload(t *testing.T, childRefs ...UploadChildRef) []byte {
 	return body
 }
 
-func assertAggReason(t *testing.T, err error, wantStatus int, wantReason string) {
+func assertAggConflict(t *testing.T, err error, wantReason string) {
 	t.Helper()
 	var st *AggregatedStatusError
 	if !errors.As(err, &st) {
 		t.Fatalf("expected AggregatedStatusError, got %T: %v", err, err)
 	}
-	if st.HTTPStatus != wantStatus || st.Reason != wantReason {
-		t.Fatalf("expected HTTP %d reason %q, got %d %q (%s)", wantStatus, wantReason, st.HTTPStatus, st.Reason, st.Message)
+	if st.HTTPStatus != http.StatusConflict || st.Reason != wantReason {
+		t.Fatalf("expected HTTP %d reason %q, got %d %q (%s)", http.StatusConflict, wantReason, st.HTTPStatus, st.Reason, st.Message)
 	}
 }
 
@@ -180,7 +181,7 @@ func TestImportUpload_409UntilBound(t *testing.T) {
 
 	child := UploadChildRef{APIVersion: storagev1alpha1.SchemeGroupVersion.String(), Kind: "Snapshot", Name: "child"}
 	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t, child))
-	assertAggReason(t, err, http.StatusConflict, ReasonImportContentNotBound)
+	assertAggConflict(t, err, ReasonImportContentNotBound)
 
 	// No reconstructed MCP is created pre-bind (nothing is written to the content layer).
 	cp := &ssv1alpha1.ManifestCheckpoint{}
@@ -314,7 +315,7 @@ func TestImportUpload_NotFound(t *testing.T) {
 func TestUploadToContent_HappyPath(t *testing.T) {
 	ctx := context.Background()
 	content := importContent()
-	cl := uploadTestClient(t, content)
+	cl := uploadTestClient(t, importModeSnapshot(true), content)
 	svc := NewImportUploadService(cl)
 
 	manifests, _ := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "cm", "namespace": testSnapNS}}})
@@ -346,6 +347,164 @@ func TestUploadToContent_MissingSnapshotRefUID(t *testing.T) {
 	manifests, _ := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "cm", "namespace": testSnapNS}}})
 	_, err := svc.UploadToContent(ctx, content, manifests)
 	assertAggStatus(t, err, http.StatusConflict)
+}
+
+// TestUploadToContent_RefusedContent pins that the content layer refuses, without writing a checkpoint, an
+// upload that could never become the manifests of the content.
+func TestUploadToContent_RefusedContent(t *testing.T) {
+	uploaded := ReconstructedManifestCheckpointName(types.UID(testSnapUID), "")
+	for _, tc := range []struct {
+		name      string
+		mode      storagev1alpha1.SnapshotMode
+		uid       types.UID
+		published string
+		noOwner   bool
+	}{
+		{name: "capture mode", mode: storagev1alpha1.SnapshotModeCapture, uid: testSnapUID},
+		{name: "mode not set", uid: testSnapUID},
+		{name: "snapshot deleted", noOwner: true},
+		{name: "snapshot recreated", mode: storagev1alpha1.SnapshotModeImport, uid: "other-uid"},
+		{name: "other checkpoint published", mode: storagev1alpha1.SnapshotModeImport, uid: testSnapUID, published: "mcp-other"},
+		{name: "published checkpoint lost", mode: storagev1alpha1.SnapshotModeImport, uid: testSnapUID, published: uploaded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			content := importContent()
+			content.Status.ManifestCheckpointName = tc.published
+			objs := []client.Object{content}
+			if !tc.noOwner {
+				snap := importModeSnapshot(true)
+				snap.UID, snap.Spec.Mode = tc.uid, tc.mode
+				objs = append(objs, snap)
+			}
+			cl := uploadTestClient(t, objs...)
+
+			_, err := NewImportUploadService(cl).UploadToContent(ctx, content, []byte(`[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"}}]`))
+			assertAggConflict(t, err, "Conflict")
+			list := &ssv1alpha1.ManifestCheckpointList{}
+			if err := cl.List(ctx, list); err != nil {
+				t.Fatalf("list MCPs: %v", err)
+			}
+			if len(list.Items) != 0 {
+				t.Fatalf("a refused upload must not leave a ManifestCheckpoint, got %d", len(list.Items))
+			}
+		})
+	}
+}
+
+// TestUploadToContent_Repeat pins the difference between a retry and a replacement, before and after the
+// aggregator publishes the checkpoint name: the same manifests succeed, other ones are refused.
+func TestUploadToContent_Repeat(t *testing.T) {
+	const first = `[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"},"data":{"n":"9007199254740993"},"x":9007199254740993}]`
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
+			ctx := context.Background()
+			content := importContent()
+			cl := uploadTestClient(t, importModeSnapshot(true), content)
+			svc := NewImportUploadService(cl)
+			name, err := svc.UploadToContent(ctx, content, []byte(first))
+			if err != nil {
+				t.Fatalf("first upload: %v", err)
+			}
+			if published {
+				content.Status.ManifestCheckpointName = name
+			}
+
+			for _, same := range []string{first, strings.ReplaceAll(first, ",", " ,\n ")} {
+				if got, err := svc.UploadToContent(ctx, content, []byte(same)); err != nil || got != name {
+					t.Fatalf("a retry must succeed with %q, got %q, %v", name, got, err)
+				}
+			}
+			for _, other := range []string{
+				`[]`,
+				strings.Replace(first, `"x":9007199254740993`, `"x":9007199254740992`, 1),
+				strings.Replace(first, `"cm"`, `"other"`, 1),
+			} {
+				_, err := svc.UploadToContent(ctx, content, []byte(other))
+				assertAggConflict(t, err, "Conflict")
+			}
+		})
+	}
+}
+
+// TestUploadToContent_Concurrent runs a whole second upload inside the first one, at every write the first
+// one makes. The same manifests must succeed for both, other ones only for the upload that got there first,
+// and the stored manifests must stay readable and belong to the winner.
+func TestUploadToContent_Concurrent(t *testing.T) {
+	const outer = `[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"outer"}}]`
+	const other = `[{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"other"}}]`
+	for _, at := range []string{"checkpoint", "chunk", "status"} {
+		for _, inner := range []string{outer, other} {
+			t.Run(fmt.Sprintf("at=%s same=%t", at, inner == outer), func(t *testing.T) {
+				ctx := context.Background()
+				content := importContent()
+				base := uploadTestClient(t, importModeSnapshot(true), content)
+				var innerErr error
+				ran := false
+				race := func(point string) {
+					if point != at || ran {
+						return
+					}
+					ran = true
+					_, innerErr = NewImportUploadService(base).UploadToContent(ctx, content, []byte(inner))
+				}
+				cl := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						switch obj.(type) {
+						case *ssv1alpha1.ManifestCheckpoint:
+							race("checkpoint")
+						case *ssv1alpha1.ManifestCheckpointContentChunk:
+							race("chunk")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+					SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						race("status")
+						return c.SubResource(sub).Update(ctx, obj, opts...)
+					},
+				})
+
+				name, outerErr := NewImportUploadService(cl).UploadToContent(ctx, content, []byte(outer))
+				if !ran {
+					t.Fatal("the second upload did not run")
+				}
+				// Before the status write the outer upload already owns the chunk, so it is the winner.
+				want := inner
+				switch {
+				case inner == outer:
+					if innerErr != nil || outerErr != nil {
+						t.Fatalf("both uploads must succeed, got inner %v, outer %v", innerErr, outerErr)
+					}
+				case at == "status":
+					want = outer
+					assertAggConflict(t, innerErr, "Conflict")
+					if outerErr != nil {
+						t.Fatalf("outer: %v", outerErr)
+					}
+				default:
+					assertAggConflict(t, outerErr, "Conflict")
+					if innerErr != nil {
+						t.Fatalf("inner: %v", innerErr)
+					}
+				}
+
+				if name == "" {
+					name = ReconstructedManifestCheckpointName(types.UID(testSnapUID), "")
+				}
+				cp := &ssv1alpha1.ManifestCheckpoint{}
+				if err := base.Get(ctx, client.ObjectKey{Name: name}, cp); err != nil {
+					t.Fatalf("get checkpoint: %v", err)
+				}
+				objs, err := CollectReconstructedManifestObjects(ctx, base, cp)
+				if err != nil || len(objs) != 1 {
+					t.Fatalf("stored manifests are not readable: %v, %v", objs, err)
+				}
+				if !strings.Contains(want, `"`+objs[0].GetName()+`"`) {
+					t.Fatalf("stored %q, want the manifests of the winner %s", objs[0].GetName(), want)
+				}
+			})
+		}
+	}
 }
 
 // TestImportUpload_LeafSkipsChildrenStatusWriteUnderConflict pins the phase-5 regression: a leaf upload

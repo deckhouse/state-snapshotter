@@ -62,7 +62,10 @@ func TestContentManifestsUpload_HappyPath(t *testing.T) {
 	cl := fake.NewClientBuilder().
 		WithScheme(contentUploadScheme()).
 		WithStatusSubresource(&ssv1alpha1.ManifestCheckpoint{}).
-		WithObjects(&storagev1alpha1.SnapshotContent{
+		WithObjects(&storagev1alpha1.Snapshot{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "snap", UID: "snap-uid-9"},
+			Spec:       storagev1alpha1.SnapshotSpec{Mode: storagev1alpha1.SnapshotModeImport},
+		}, &storagev1alpha1.SnapshotContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "c1", UID: "c1-uid"},
 			Spec: storagev1alpha1.SnapshotContentSpec{
 				SnapshotRef: &storagev1alpha1.SnapshotSubjectRef{
