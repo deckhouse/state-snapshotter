@@ -465,6 +465,12 @@ The protection works as follows:
 
 Keep the following limitations in mind when using snapshots:
 
+- The manifest of one object, compressed with gzip and encoded in Base64, must not exceed 1048576 bytes. Text usually
+  compresses well, so the limit mostly affects Secret and ConfigMap objects with archives, keys or other data that does
+  not compress: starting from about 570 KiB of such data. If the namespace has such an object, the snapshot gets
+  `Ready=False` with the `ManifestCheckpointFailed` reason. The condition message and the Snapshot event name the
+  object, its size and the limit. Reduce the object or
+  exclude it with the `state-snapshotter.deckhouse.io/exclude` label, delete the Snapshot and create a new one.
 - A Snapshot captures objects only in its own namespace. The only cluster-scoped object included in the snapshot is
   the corresponding Namespace object.
 - Manifests are stored as-is, including `status`. Service fields such as `status`, `resourceVersion` and `uid` are

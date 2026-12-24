@@ -1013,6 +1013,8 @@ The request body must meet the following requirements:
   `name`, and if any of these fields is missing, the request is rejected with `400`. The reference carries no namespace:
   child nodes are in the snapshot's namespace. For a node without child nodes, the list is empty.
 - A VolumeSnapshot node cannot have child nodes. A non-empty `childRefs` for it is rejected with `400`.
+- The manifest of one object, compressed with gzip and encoded in Base64, must not exceed 1048576 bytes. Otherwise the
+  request is rejected with `413`, nothing is stored, and the error names the object and its size.
 - The request body must not exceed 64 MiB. The limit applies to one node's own manifests, not to the whole tree. A
   request with a larger body is rejected with `413`.
 
@@ -1054,7 +1056,7 @@ documentation.
 | `404` | No object with the specified name exists in the namespace | Check the namespace and the object name |
 | `405` | A wrong HTTP method from a caller that has rights for both methods. Reads use `GET`, uploads use `POST` | Fix the method |
 | `409` | The node is not ready for the operation yet, or there is a state conflict. Possible causes: the SnapshotContent is not bound yet, the object is not in `Import` mode, the node's stored manifests are not readable yet, one object appears twice in the node's manifests, other manifests are already uploaded for the node, an imported node contains a kind that the cluster does not serve. Before the SnapshotContent is bound, an upload returns `reason: ImportContentNotBound` and a read returns `reason: Conflict` | For temporary unavailability, retry with a delay within a bounded period, then fail. If the object is not in `Import`, create a new object in that mode. Duplicate objects or incorrect stored manifests require a new import with corrected content: stored manifests cannot be replaced. A retry with the same manifests succeeds |
-| `413` | The upload request body exceeds 64 MiB | JSON whitespace can be removed without changing the content. If the body still exceeds the limit, fail the operation. Do not remove manifests or split one node's upload across requests |
+| `413` | The upload request body exceeds 64 MiB, or the manifest of one object is too large to be stored | JSON whitespace can be removed from a large body without changing the content. If the body still exceeds the limit, or the error names an object, fail the operation. Do not remove manifests or split one node's upload across requests |
 | `500` | An internal error of the module while serving the request, with `reason: InternalError` | Retry the request with a delay. If the error repeats, check the logs of the `state-snapshotter` controller |
 | `502` | Only for VolumeSnapshot nodes and nodes of other modules: the module serving the node got no response from the `state-snapshotter` aggregated API | Retry the request with a delay |
 | `503` | The aggregated API is temporarily not serving requests: the module is starting, restarting, or has not loaded its snapshot registry yet. Also returned when the module could not find out whether the kind of an object in an imported node is namespaced | Retry the request with a delay |

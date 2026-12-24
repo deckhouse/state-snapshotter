@@ -27,7 +27,9 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,6 +56,7 @@ import (
 	controllercommon "github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/controllers/snaphelpers"
 	deckhousev1alpha1 "github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/deckhouseio/v1alpha1"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/config"
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/manifestchunk"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/namespacemanifest"
 )
 
@@ -257,7 +260,7 @@ func (r *ManifestCheckpointController) Reconcile(ctx context.Context, req ctrl.R
 	// Guard: Check if already in terminal state (Ready=True|False) - MCR is immutable once terminal
 	// Terminal state means no further processing - TTL cleanup is handled by background scanner
 	if r.isTerminal(mcr) {
-		return ctrl.Result{}, nil
+		return r.nameFailedCheckpoint(ctx, mcr)
 	}
 
 	// Guard: Check if checkpoint already exists (idempotency check).
@@ -314,6 +317,14 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 			}
 			return ctrl.Result{}, err
 		}
+	}
+
+	// The capture has failed for good and only the request does not say so yet. The objects may have changed since,
+	// and the cache may not have the failure yet.
+	if checkpoint, err := failedCheckpointOf(ctx, r.APIReader, mcr); err != nil {
+		return ctrl.Result{}, err
+	} else if checkpoint != nil {
+		return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, checkpoint)
 	}
 
 	// Collect all target objects (verbatim: each explicit spec.targets entry, stored raw).
@@ -582,15 +593,11 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 			LastTransitionTime: now,
 		})
 		if updateErr := r.Status().Update(ctx, checkpoint); updateErr != nil {
-			r.Logger.Error("Failed to update checkpoint status to Failed", logger.Err(updateErr), slog.String("checkpoint", checkpointName))
+			// The request must not become terminal before its checkpoint: nothing would reconcile it again,
+			// and the snapshot would wait for the checkpoint forever.
+			return ctrl.Result{}, fmt.Errorf("mark ManifestCheckpoint %s as failed: %w", checkpointName, updateErr)
 		}
-		if err := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, fmt.Sprintf("Failed to create chunks: %v", err)); err != nil {
-			if errors.IsNotFound(err) {
-				return ctrl.Result{}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
+		return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, checkpoint)
 	}
 
 	// Update checkpoint with chunks info
@@ -649,6 +656,11 @@ func (r *ManifestCheckpointController) finalizeMCRIfCheckpointHandedOff(
 		return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, nil
 	}
 	if ready.Status == metav1.ConditionFalse && ready.Reason == storagev1alpha1.ManifestCheckpointConditionReasonFailed {
+		// The failure is recorded and final, so what an earlier attempt has written is of no use.
+		if err := r.deleteChunksOfFailedCheckpoint(ctx, checkpoint); err != nil {
+			return ctrl.Result{}, err
+		}
+		// The snapshot learns about the failure from the checkpoint, which it finds by this name.
 		mcr.Status.CheckpointName = checkpoint.Name
 		if err := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, ready.Message); err != nil {
 			return ctrl.Result{}, err
@@ -672,6 +684,106 @@ func (r *ManifestCheckpointController) finalizeMCRIfCheckpointHandedOff(
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// nameFailedCheckpoint publishes the name of the failed checkpoint in a request that ended without it, as earlier
+// versions left it. Any other terminal request is not touched.
+func (r *ManifestCheckpointController) nameFailedCheckpoint(ctx context.Context, mcr *storagev1alpha1.ManifestCaptureRequest) (ctrl.Result, error) {
+	if mcr.Status.CheckpointName != "" ||
+		!meta.IsStatusConditionFalse(mcr.Status.Conditions, storagev1alpha1.ManifestCaptureRequestConditionTypeReady) {
+		return ctrl.Result{}, nil
+	}
+	checkpoint, err := failedCheckpointOf(ctx, r.Client, mcr)
+	if err != nil || checkpoint == nil {
+		return ctrl.Result{}, err
+	}
+	// The snapshot reads the checkpoint from the same cache, so the name is published only once the hint is there.
+	if added, err := r.addRecreateHint(ctx, checkpoint); err != nil || added {
+		return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, err
+	}
+	return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, checkpoint)
+}
+
+const (
+	// recreateHint is added to the failure recorded by an earlier version, which does not tell what to do.
+	recreateHint = ". The capture is not repeated: delete the snapshot and create a new one"
+	// maxConditionMessage is the maxLength of the message of a condition in the CRDs.
+	maxConditionMessage = 32768
+)
+
+// addRecreateHint adds the hint to the message of the failed checkpoint, once, and reports whether it did. A message
+// that has no room for it is left as it is.
+func (r *ManifestCheckpointController) addRecreateHint(ctx context.Context, checkpoint *storagev1alpha1.ManifestCheckpoint) (bool, error) {
+	ready := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady)
+	if strings.HasSuffix(ready.Message, recreateHint) || len(ready.Message)+len(recreateHint) > maxConditionMessage {
+		return false, nil
+	}
+	ready.Message += recreateHint
+	if err := r.Status().Update(ctx, checkpoint); err != nil {
+		return false, fmt.Errorf("add the hint to the failed ManifestCheckpoint %s: %w", checkpoint.Name, err)
+	}
+	return true, nil
+}
+
+// failedCheckpointOf returns the checkpoint of the request if it has failed, and nil otherwise. The name is derived
+// from the uid of the request, so the checkpoint cannot belong to another one.
+func failedCheckpointOf(ctx context.Context, reader client.Reader, mcr *storagev1alpha1.ManifestCaptureRequest) (*storagev1alpha1.ManifestCheckpoint, error) {
+	checkpoint := &storagev1alpha1.ManifestCheckpoint{}
+	if err := reader.Get(ctx, client.ObjectKey{Name: namespacemanifest.GenerateManifestCheckpointNameFromUID(mcr.UID)}, checkpoint); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if ready := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady); ready == nil ||
+		ready.Status != metav1.ConditionFalse || ready.Reason != storagev1alpha1.ManifestCheckpointConditionReasonFailed {
+		return nil, nil
+	}
+	return checkpoint, nil
+}
+
+// holdsFailureOfLiveSnapshot reports whether the request is all that keeps the reason of a failed capture for its
+// snapshot. Requests of earlier versions do not name the checkpoint until they are reconciled.
+func holdsFailureOfLiveSnapshot(ctx context.Context, reader client.Reader, mcr *storagev1alpha1.ManifestCaptureRequest) (bool, error) {
+	if metav1.GetControllerOf(mcr) == nil ||
+		!meta.IsStatusConditionFalse(mcr.Status.Conditions, storagev1alpha1.ManifestCaptureRequestConditionTypeReady) {
+		return false, nil
+	}
+	if mcr.Status.CheckpointName != "" {
+		return true, nil
+	}
+	checkpoint, err := failedCheckpointOf(ctx, reader, mcr)
+	return checkpoint != nil, err
+}
+
+// deleteUnchanged deletes the request unless it has changed since it was read.
+func deleteUnchanged(ctx context.Context, c client.Client, mcr *storagev1alpha1.ManifestCaptureRequest) error {
+	return c.Delete(ctx, mcr, client.Preconditions{UID: &mcr.UID, ResourceVersion: &mcr.ResourceVersion})
+}
+
+// deleteChunksOfFailedCheckpoint deletes the chunks that were written before the capture failed. They are written in
+// order, so the first missing one ends the search, and deleted from the last to the first, so an interrupted deletion
+// leaves no gap that would hide the rest. A chunk of another checkpoint is never touched.
+func (r *ManifestCheckpointController) deleteChunksOfFailedCheckpoint(ctx context.Context, checkpoint *storagev1alpha1.ManifestCheckpoint) error {
+	var chunks []*metav1.PartialObjectMetadata
+	for {
+		chunk := &metav1.PartialObjectMetadata{}
+		chunk.SetGroupVersionKind(storagev1alpha1.SchemeGroupVersion.WithKind("ManifestCheckpointContentChunk"))
+		name := names.ChunkName(checkpoint.UID, len(chunks))
+		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, chunk); err != nil {
+			if errors.IsNotFound(err) {
+				break
+			}
+			return fmt.Errorf("get chunk %s of the failed checkpoint %s: %w", name, checkpoint.Name, err)
+		}
+		if owner := metav1.GetControllerOf(chunk); owner == nil || owner.UID != checkpoint.UID {
+			break
+		}
+		chunks = append(chunks, chunk)
+	}
+	for _, chunk := range slices.Backward(chunks) {
+		if err := r.Delete(ctx, chunk, client.Preconditions{UID: &chunk.UID}); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("delete chunk %s of the failed checkpoint %s: %w", chunk.Name, checkpoint.Name, err)
+		}
+	}
+	return nil
 }
 
 // manifestCheckpointDoneOrFailed reports whether the checkpoint has reached a stable state where no
@@ -827,7 +939,8 @@ func (r *ManifestCheckpointController) sortObjects(objects []unstructured.Unstru
 func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpointName string, checkpointUID string, objects []unstructured.Unstructured) ([]storagev1alpha1.ChunkInfo, error) {
 	// Snapshot the size limit once under the config lock (see configMu): a concurrent reconcile may be
 	// rewriting Config via loadConfigFromConfigMap while this chunking runs.
-	maxChunkSize := r.configMaxChunkSizeBytes()
+	// A larger configured limit would build chunks the API server refuses.
+	maxChunkSize := min(r.configMaxChunkSizeBytes(), manifestchunk.MaxPayloadBytes)
 	r.Logger.Info("createChunks: Starting",
 		"checkpoint", checkpointName,
 		"objects", len(objects),
@@ -945,8 +1058,9 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 	}
 	chunks := make([]chunkData, 0)
 	currentChunk := chunkData{objects: make([]interface{}, 0)}
+	var tooLarge []manifestchunk.TooLargeObject
 
-	for _, obj := range jsonObjects {
+	for i, obj := range jsonObjects {
 		// Check if adding this object would exceed the limit
 		// We estimate compressed size by checking the current chunk + new object
 		testChunk := make([]interface{}, len(currentChunk.objects))
@@ -976,8 +1090,17 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 			// Now check if single object exceeds limit
 			singleObjJSON, _ := json.Marshal([]interface{}{obj})
 			singleGzipBytes, err := r.compressToBytes(singleObjJSON)
+			if err == nil && len(singleGzipBytes) > manifestchunk.MaxPayloadBytes {
+				tooLarge = append(tooLarge, manifestchunk.TooLargeObject{
+					Kind:         objects[i].GetKind(),
+					Namespace:    objects[i].GetNamespace(),
+					Name:         objects[i].GetName(),
+					PayloadBytes: len(singleGzipBytes),
+				})
+				continue
+			}
 			if err == nil && len(singleGzipBytes) > int(maxChunkSize) {
-				r.Logger.Warn("Object exceeds MaxChunkSizeBytes - storing as-is, may break etcd on large clusters",
+				r.Logger.Warn("Object exceeds MaxChunkSizeBytes - storing it in a chunk of its own",
 					"compressedSizeBytes", len(singleGzipBytes),
 					"maxSizeBytes", maxChunkSize)
 				chunks = append(chunks, chunkData{objects: []interface{}{obj}})
@@ -987,6 +1110,10 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 
 		// Add object to current chunk
 		currentChunk.objects = append(currentChunk.objects, obj)
+	}
+
+	if len(tooLarge) > 0 {
+		return nil, &terminalCaptureError{err: &manifestchunk.TooLargeError{Objects: tooLarge}}
 	}
 
 	// Add last chunk if not empty
@@ -1413,6 +1540,7 @@ func (r *ManifestCheckpointController) SetupWithManager(mgr ctrl.Manager) error 
 //   - TTL starts counting from CompletionTimestamp (when MCR reaches Ready=True or Ready=False)
 //   - Expiration time = CompletionTimestamp + config.DefaultTTL
 //   - Only MCRs with CompletionTimestamp are eligible for deletion
+//   - A request whose checkpoint failed is kept as long as the snapshot that owns it
 //
 // 4. Scanner behavior:
 //   - Scanner does NOT update status
@@ -1492,6 +1620,20 @@ func (r *ManifestCheckpointController) scanAndDeleteExpiredMCRs(ctx context.Cont
 			continue // Skip non-terminal MCRs
 		}
 
+		// Keep the failed request of a snapshot that still exists. Its checkpoint, which holds the reason of
+		// the failure, is deleted with it: the snapshot would go back to waiting, or create the request again.
+		// The request is deleted together with the snapshot, its owner.
+		keep, err := holdsFailureOfLiveSnapshot(ctx, client, mcr)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "Failed to get the checkpoint of a failed ManifestCaptureRequest, keeping the request until the next scan",
+				"namespace", mcr.Namespace,
+				"name", mcr.Name)
+		}
+		if keep || err != nil {
+			skippedCount++
+			continue
+		}
+
 		// Skip if no completionTimestamp
 		if mcr.Status.CompletionTimestamp == nil {
 			skippedCount++
@@ -1512,13 +1654,18 @@ func (r *ManifestCheckpointController) scanAndDeleteExpiredMCRs(ctx context.Cont
 				"ttl", defaultTTL)
 
 			// MCP deletion is handled by ObjectKeeper (FollowObject + ownerRef).
-			if err := client.Delete(ctx, mcr); err != nil {
-				if errors.IsNotFound(err) {
+			if err := deleteUnchanged(ctx, client, mcr); err != nil {
+				switch {
+				case errors.IsNotFound(err):
 					// Already deleted, that's fine (double-delete is safe)
 					log.FromContext(ctx).V(1).Info("MCR already deleted during TTL scan",
 						"namespace", mcr.Namespace,
 						"name", mcr.Name)
-				} else {
+				case errors.IsConflict(err):
+					log.FromContext(ctx).V(1).Info("MCR has changed during TTL scan, leaving it to the next one",
+						"namespace", mcr.Namespace,
+						"name", mcr.Name)
+				default:
 					log.FromContext(ctx).Error(err, "Failed to delete expired ManifestCaptureRequest",
 						"namespace", mcr.Namespace,
 						"name", mcr.Name)

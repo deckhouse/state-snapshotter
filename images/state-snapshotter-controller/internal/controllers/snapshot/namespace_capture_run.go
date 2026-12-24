@@ -227,6 +227,16 @@ func (r *SnapshotReconciler) reconcileNamespaceCapture(
 		return ctrl.Result{}, err
 	}
 
+	// The manifest leg has failed for good, or waits for the manifests of a child that never come: there is
+	// nothing to poll for, and a change of Ready starts a new reconcile. Ready and its reason are written by the
+	// core and are not copied into the domain phase. Other terminal reasons can be left from the planning above.
+	if !manifestLegCaptured(nsSnap) {
+		switch adapter.ReadyReason() {
+		case snapshotpkg.ReasonManifestCheckpointFailed, snapshotpkg.ReasonChildrenFailed, storagev1alpha1.ReasonChildSnapshotLost:
+			return ctrl.Result{}, nil
+		}
+	}
+
 	// 7. Manifest-exclude leg: base namespace allowlist minus the subtree already captured by descendants,
 	//    published via the SDK MCR. Main chases the published manifestCaptureRequestName -> MCP -> handoff and
 	//    latches commonController.manifestCaptured.

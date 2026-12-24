@@ -39,12 +39,12 @@ import (
 
 	"github.com/deckhouse/state-snapshotter/api/names"
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/manifestchunk"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/namespacemanifest"
 )
 
-// reconstructMaxChunkBytes bounds a single reconstructed chunk's compressed (gzip) payload. It mirrors
-// the capture default (config.MaxChunkSizeBytes) and stays well under the chunk CRD 1 MiB cap.
-const reconstructMaxChunkBytes = 800 * 1000
+// reconstructMaxChunkBytes bounds a single reconstructed chunk's compressed (gzip) payload.
+const reconstructMaxChunkBytes = manifestchunk.MaxPayloadBytes
 
 const (
 	// ReconstructedManifestCheckpointLabelKey marks a ManifestCheckpoint as reconstructed on the import
@@ -128,6 +128,9 @@ func ReconstructManifestCheckpoint(
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("get ManifestCheckpoint %s: %w", checkpointName, err)
+	}
+	if err := checkManifestsFitChunks(rawManifests); err != nil {
+		return err
 	}
 
 	// Provenance note: unlike capture-path MCPs (which carry the source-request label pointing at the
@@ -372,6 +375,47 @@ func groupObjectsBySize(objects []json.RawMessage) [][]json.RawMessage {
 		groups = append(groups, current)
 	}
 	return groups
+}
+
+// checkManifestsFitChunks fails with a TooLargeError if a chunk cannot hold some object of the JSON array. The
+// objects are grouped as they are when written: an object that fits only next to others is accepted.
+func checkManifestsFitChunks(manifests []byte) error {
+	var objects []json.RawMessage
+	if err := json.Unmarshal(manifests, &objects); err != nil {
+		return fmt.Errorf("manifests are not a JSON array: %w", err)
+	}
+	// gzip adds a few bytes at most to what it cannot compress.
+	if !slices.ContainsFunc(objects, func(raw json.RawMessage) bool { return len(raw) > manifestchunk.MaxPayloadBytes/2 }) {
+		return nil
+	}
+	var tooLarge []manifestchunk.TooLargeObject
+	for _, group := range groupObjectsBySize(objects) {
+		if len(group) != 1 || len(group[0]) <= manifestchunk.MaxPayloadBytes/2 {
+			continue
+		}
+		payload, err := json.Marshal(group)
+		if err != nil {
+			return fmt.Errorf("marshal an uploaded manifest: %w", err)
+		}
+		gz, err := gzipBytes(payload)
+		if err != nil {
+			return err
+		}
+		if len(gz) <= manifestchunk.MaxPayloadBytes {
+			continue
+		}
+		var id metav1.PartialObjectMetadata
+		if err := json.Unmarshal(group[0], &id); err != nil {
+			return fmt.Errorf("read the identity of an uploaded manifest: %w", err)
+		}
+		tooLarge = append(tooLarge, manifestchunk.TooLargeObject{
+			Kind: id.Kind, Namespace: id.Namespace, Name: id.Name, PayloadBytes: len(gz),
+		})
+	}
+	if len(tooLarge) > 0 {
+		return &manifestchunk.TooLargeError{Objects: tooLarge}
+	}
+	return nil
 }
 
 func gzipBytes(data []byte) ([]byte, error) {

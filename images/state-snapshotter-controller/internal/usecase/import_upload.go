@@ -27,14 +27,17 @@ import (
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/storage/v1alpha1"
 	ssv1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/manifestchunk"
 )
 
 // ReasonImportContentNotBound is the canonical status.reason of the 409 the NAMESPACED upload
@@ -155,6 +158,11 @@ func (s *ImportUploadService) Upload(ctx context.Context, snapshotGVK schema.Gro
 		return "", err
 	}
 
+	// Before anything is written, childRefs included.
+	if err := s.refuseTooLargeManifests(ctx, uid, manifests); err != nil {
+		return "", err
+	}
+
 	// childRefs is a snapshot-layer attribute: the CR owner records it on its own status regardless of bind
 	// (idempotent, skip-if-equal). A node with no children makes this a no-op.
 	if err := s.writeChildrenSnapshotRefs(ctx, snapshotGVK, namespace, name, payload.ChildRefs); err != nil {
@@ -243,6 +251,23 @@ func (s *ImportUploadService) uploadToContent(ctx context.Context, content *stor
 		return "", classifyReconstructError(err)
 	}
 	return checkpointName, nil
+}
+
+// refuseTooLargeManifests refuses manifests that cannot be stored. If the snapshot already has its manifests, nothing
+// is going to be stored, and the upload is answered by comparing them.
+func (s *ImportUploadService) refuseTooLargeManifests(ctx context.Context, snapshotUID types.UID, manifests []byte) error {
+	name := ReconstructedManifestCheckpointName(snapshotUID, "")
+	checkpoint := &ssv1alpha1.ManifestCheckpoint{}
+	if err := s.client.Get(ctx, client.ObjectKey{Name: name}, checkpoint); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("get ManifestCheckpoint %s: %w", name, err)
+	}
+	if meta.IsStatusConditionTrue(checkpoint.Status.Conditions, ssv1alpha1.ManifestCheckpointConditionTypeReady) {
+		return nil
+	}
+	if err := checkManifestsFitChunks(manifests); err != nil {
+		return classifyReconstructError(err)
+	}
+	return nil
 }
 
 // verifyManifestScopes refuses manifests a namespace snapshot cannot hold: objects of cluster-scoped kinds,
@@ -443,10 +468,14 @@ func validateUploadChildRefs(childRefs []UploadChildRef) error {
 }
 
 // classifyReconstructError maps a malformed-manifests reconstruction error to 400, manifests other than the
-// stored ones to 409, and everything else to 500.
+// stored ones to 409, objects that no chunk can hold to 413, and everything else to 500.
 func classifyReconstructError(err error) error {
 	if errors.Is(err, errOtherManifestsStored) {
 		return NewAggregatedStatusError(http.StatusConflict, "Conflict", err.Error())
+	}
+	var tooLarge *manifestchunk.TooLargeError
+	if errors.As(err, &tooLarge) {
+		return NewAggregatedStatusError(http.StatusRequestEntityTooLarge, string(metav1.StatusReasonRequestEntityTooLarge), tooLarge.Error())
 	}
 	if strings.Contains(err.Error(), "not a JSON array") {
 		return NewAggregatedStatusError(http.StatusBadRequest, "BadRequest", err.Error())

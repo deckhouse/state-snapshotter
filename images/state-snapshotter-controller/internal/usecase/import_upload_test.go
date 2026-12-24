@@ -18,9 +18,13 @@ package usecase
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"strings"
 	"testing"
@@ -299,6 +303,148 @@ func TestImportUpload_RejectsBadPayload(t *testing.T) {
 	badChild, _ := json.Marshal(ManifestsAndChildrenUpload{Manifests: manifests, ChildRefs: []UploadChildRef{{APIVersion: "v1", Kind: "ConfigMap"}}})
 	_, err = svc.Upload(ctx, gvk, testSnapNS, testSnapName, badChild)
 	assertAggStatus(t, err, http.StatusBadRequest)
+}
+
+// An object that no chunk can hold is a permanent refusal, not a 500 the client would repeat, and leaves nothing.
+func TestImportUpload_RefusesTooLargeObjects(t *testing.T) {
+	ctx := context.Background()
+	random := make([]byte, 800_000)
+	rand.New(rand.NewSource(1)).Read(random)
+	payload := func(size int) []byte {
+		manifests, err := json.Marshal([]map[string]interface{}{
+			{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"name": "small", "namespace": testSnapNS}},
+			{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]interface{}{"name": "large", "namespace": testSnapNS},
+				"data": map[string]interface{}{"blob": random[:size]}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(ManifestsAndChildrenUpload{Manifests: manifests, ChildRefs: []UploadChildRef{
+			{APIVersion: "demo.example.com/v1", Kind: "DemoSnapshot", Name: "child"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	cl := uploadTestClient(t, importModeSnapshot(true), importContent())
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
+
+	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(700*1024))
+	assertAggStatus(t, err, http.StatusRequestEntityTooLarge)
+	if !strings.Contains(err.Error(), "Secret "+testSnapNS+"/large") || strings.Contains(err.Error(), "small") {
+		t.Errorf("error = %v, want it to name the large Secret alone", err)
+	}
+	checkpoints, chunks := &ssv1alpha1.ManifestCheckpointList{}, &ssv1alpha1.ManifestCheckpointContentChunkList{}
+	if err := cl.List(ctx, checkpoints); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.List(ctx, chunks); err != nil {
+		t.Fatal(err)
+	}
+	if len(checkpoints.Items)+len(chunks.Items) != 0 {
+		t.Errorf("a refused upload left %d checkpoints and %d chunks", len(checkpoints.Items), len(chunks.Items))
+	}
+
+	snapshot := &storagev1alpha1.Snapshot{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testSnapNS, Name: testSnapName}, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Status.ChildrenSnapshotRefs) != 0 {
+		t.Errorf("a refused upload left childrenSnapshotRefs %v", snapshot.Status.ChildrenSnapshotRefs)
+	}
+
+	if _, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(500*1024)); err != nil {
+		t.Errorf("an object that fits is refused: %v", err)
+	}
+
+	// The stored manifests come first: whatever the size, others are a conflict.
+	_, err = svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(700*1024))
+	assertAggStatus(t, err, http.StatusConflict)
+}
+
+func TestUploadToContent_TooLargeObjects(t *testing.T) {
+	ctx := context.Background()
+	random := make([]byte, 700*1024)
+	rand.New(rand.NewSource(1)).Read(random)
+	manifests, err := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "Secret",
+		"metadata": map[string]interface{}{"name": "large", "namespace": testSnapNS}, "data": map[string]interface{}{"blob": random}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		mode storagev1alpha1.SnapshotMode
+		want int
+	}{
+		"import":  {storagev1alpha1.SnapshotModeImport, http.StatusRequestEntityTooLarge},
+		"capture": {storagev1alpha1.SnapshotModeCapture, http.StatusConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			snapshot, content := importModeSnapshot(true), importContent()
+			snapshot.Spec.Mode = tc.mode
+			cl := uploadTestClient(t, snapshot, content)
+			_, err := NewImportUploadService(cl, NewKindScopes(testDiscovery())).UploadToContent(ctx, content, manifests)
+			assertAggStatus(t, err, tc.want)
+			checkpoints := &ssv1alpha1.ManifestCheckpointList{}
+			if err := cl.List(ctx, checkpoints); err != nil || len(checkpoints.Items) != 0 {
+				t.Errorf("%d checkpoints, error %v; want none", len(checkpoints.Items), err)
+			}
+		})
+	}
+}
+
+// Another gzip implementation may have fitted an object that this one cannot.
+func TestImportUpload_RepeatIsNotCheckedForSize(t *testing.T) {
+	ctx := context.Background()
+	cl := uploadTestClient(t, importModeSnapshot(true), importContent())
+	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
+	name, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, uploadPayload(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	random := make([]byte, 700*1024)
+	rand.New(rand.NewSource(1)).Read(random)
+	object, err := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "Secret",
+		"metadata": map[string]interface{}{"name": "large", "namespace": testSnapNS}, "data": map[string]interface{}{"blob": random}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := &ssv1alpha1.ManifestCheckpoint{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: name}, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	var compact []json.RawMessage
+	if err := json.Unmarshal(object, &compact); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzipBytes(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(gz)
+	chunk := &ssv1alpha1.ManifestCheckpointContentChunk{}
+	if err := cl.Get(ctx, types.NamespacedName{Name: checkpoint.Status.Chunks[0].Name}, chunk); err != nil {
+		t.Fatal(err)
+	}
+	chunk.Spec.Data, chunk.Spec.Checksum = base64.StdEncoding.EncodeToString(gz), hex.EncodeToString(sum[:])
+	if err := cl.Update(ctx, chunk); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint.Status.Chunks[0].Checksum = chunk.Spec.Checksum
+	if err := cl.Status().Update(ctx, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(ManifestsAndChildrenUpload{Manifests: object})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, body); err != nil {
+		t.Errorf("a repeated upload is refused: %v", err)
+	}
 }
 
 func TestImportUpload_NotFound(t *testing.T) {

@@ -8,6 +8,10 @@ highlights: []
 # new_features: []
 # improvements: []
 fixes:
+  - "A snapshot of a namespace with an object too large to be stored now fails with the `ManifestCheckpointFailed` reason. The condition message and a Snapshot event name the object, its size and the limit. Previously the snapshot stayed in `ManifestCapturePending` without an explanation."
+  - "Snapshots that were stuck in `ManifestCapturePending` because of such an object now also fail with the `ManifestCheckpointFailed` reason. Their message may not name the object, but it tells to delete the snapshot and create a new one."
+  - "A snapshot no longer fails because many small objects together slightly exceed the size of one storage chunk."
+  - "Uploading a manifest that is too large to be stored is now rejected with `413` and leaves nothing behind. Previously the request failed with `500` and could leave a part of the manifests."
   - "Uploading manifests to the `SnapshotContent` of a snapshot in `Capture` mode is now rejected with `409`. Previously the request succeeded and left an unused `ManifestCheckpoint`."
   - "Uploading manifests to an imported snapshot node that already has other manifests is now rejected with `409`. Previously the request succeeded, but the stored manifests did not change. A retry with the same manifests still succeeds."
 security:

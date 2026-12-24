@@ -19,7 +19,9 @@ package snapshotcontent
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/retry"
@@ -179,9 +181,16 @@ func (r *SnapshotContentController) patchOwnerReadyFromContent(
 		if err := r.Status().Patch(ctx, fresh, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return fmt.Errorf("mirror Snapshot Ready: %w", err)
 		}
+		if reason == snapshot.ReasonManifestCheckpointFailed && r.Recorder != nil {
+			r.Recorder.Eventf(fresh, nil, corev1.EventTypeWarning, reason, "CaptureManifests", "%s",
+				strings.ToValidUTF8(message[:min(len(message), maxEventNoteBytes)], ""))
+		}
 		return nil
 	})
 }
+
+// maxEventNoteBytes is the longest note the API server accepts in an Event.
+const maxEventNoteBytes = 1024
 
 // applyDomainPhaseFold folds the owning Snapshot's domain capture phase
 // (status.captureState.domainSpecificController.phase) into a base Ready triple. It is the SINGLE shared
