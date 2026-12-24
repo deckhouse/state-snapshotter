@@ -16,6 +16,10 @@ limitations under the License.
 package manifestchunk
 
 import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	"math/rand"
 	"os"
 	"strings"
 	"testing"
@@ -75,6 +79,36 @@ func TestTooLargeErrorNamesTheFirstObjects(t *testing.T) {
 			got := (&TooLargeError{Objects: tc.objects}).Error()
 			if !strings.HasSuffix(got, tc.end) || !strings.Contains(got, "1048576 bytes") || len(got) > maxMessageBytes+50 {
 				t.Errorf("%d bytes: %q, want it to end with %q", len(got), got, tc.end)
+			}
+		})
+	}
+}
+
+func TestCompressToFit(t *testing.T) {
+	random := make([]byte, 1000<<10)
+	rand.New(rand.NewSource(1)).Read(random)
+	for _, tc := range []struct {
+		kib             int
+		fits, isDefault bool
+	}{
+		{500, true, true},
+		{570, true, true},
+		{600, true, false},
+		{760, true, false},
+		{1000, false, false},
+	} {
+		t.Run(fmt.Sprintf("%d KiB", tc.kib), func(t *testing.T) {
+			manifests := []byte(`[{"data":"` + base64.StdEncoding.EncodeToString(random[:tc.kib<<10]) + `"}]`)
+			usual, err := Compress(manifests)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := CompressToFit(manifests)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fits := len(got) <= MaxPayloadBytes; fits != tc.fits || bytes.Equal(got, usual) != tc.isDefault {
+				t.Errorf("%d bytes, %d at the default level; want it to fit: %v, to stay at the default level: %v", len(got), len(usual), tc.fits, tc.isDefault)
 			}
 		})
 	}

@@ -22,6 +22,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"testing"
+
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/manifestchunk"
 )
 
 func FuzzValidateUploadPayload(f *testing.F) {
@@ -75,7 +77,7 @@ func FuzzValidateUploadPayload(f *testing.F) {
 			if err != nil {
 				t.Fatalf("marshal group %d failed: %v", idx, err)
 			}
-			gz, err := gzipBytes(groupJSON)
+			gz, err := manifestchunk.Compress(groupJSON)
 			if err != nil {
 				t.Fatalf("gzipBytes group %d failed: %v", idx, err)
 			}

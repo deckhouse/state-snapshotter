@@ -267,7 +267,7 @@ func writeReconstructedChunks(
 		if err != nil {
 			return nil, 0, 0, fmt.Errorf("marshal chunk %d for %s: %w", index, checkpointName, err)
 		}
-		gz, err := gzipBytes(payload)
+		gz, err := manifestchunk.CompressToFit(payload)
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -363,7 +363,7 @@ func groupObjectsBySize(objects []json.RawMessage) [][]json.RawMessage {
 			groups = append(groups, []json.RawMessage{obj})
 			continue
 		}
-		gz, err := gzipBytes(payload)
+		gz, err := manifestchunk.Compress(payload)
 		if err == nil && len(gz) > reconstructMaxChunkBytes && len(current) > 0 {
 			groups = append(groups, current)
 			current = []json.RawMessage{obj}
@@ -397,7 +397,7 @@ func checkManifestsFitChunks(manifests []byte) error {
 		if err != nil {
 			return fmt.Errorf("marshal an uploaded manifest: %w", err)
 		}
-		gz, err := gzipBytes(payload)
+		gz, err := manifestchunk.CompressToFit(payload)
 		if err != nil {
 			return err
 		}
@@ -416,18 +416,6 @@ func checkManifestsFitChunks(manifests []byte) error {
 		return &manifestchunk.TooLargeError{Objects: tooLarge}
 	}
 	return nil
-}
-
-func gzipBytes(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	if _, err := gw.Write(data); err != nil {
-		return nil, fmt.Errorf("gzip write: %w", err)
-	}
-	if err := gw.Close(); err != nil {
-		return nil, fmt.Errorf("gzip close: %w", err)
-	}
-	return buf.Bytes(), nil
 }
 
 // CollectReconstructedManifestObjects decodes every object stored in a ManifestCheckpoint's chunks (the

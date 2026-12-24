@@ -16,10 +16,14 @@ limitations under the License.
 package manifestcapture
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"strings"
 	"testing"
@@ -90,7 +94,7 @@ func storedChunks(t *testing.T, cl ctrlclient.Client) []storagev1alpha1.Manifest
 // largestStoredSecret finds how many characters of data still fit into a chunk.
 func largestStoredSecret(t *testing.T) int {
 	t.Helper()
-	fits, refused := 700_000, 800_000
+	fits, refused := 900_000, 1_100_000
 	for refused-fits > 1 {
 		middle := (fits + refused) / 2
 		r, _ := chunkLimitController(t, config.DefaultMaxChunkSizeBytes, interceptor.Funcs{})
@@ -161,7 +165,7 @@ func TestCreateChunks_GroupsStayWithinTheLimit(t *testing.T) {
 	}
 }
 
-// captureOfConfigMaps returns a request for a small ConfigMap and two with the given amount of data.
+// captureOfConfigMaps returns a request for four ConfigMaps: two with the given amount of data between two small ones.
 func captureOfConfigMaps(t *testing.T, large int, funcs interceptor.Funcs) (*ManifestCheckpointController, ctrlclient.Client, controllerruntime.Request) {
 	t.Helper()
 	mcr := &storagev1alpha1.ManifestCaptureRequest{
@@ -171,7 +175,7 @@ func captureOfConfigMaps(t *testing.T, large int, funcs interceptor.Funcs) (*Man
 		},
 	}
 	objs := []ctrlclient.Object{mcr}
-	for _, name := range []string{"a-small", "b-large", "c-large"} {
+	for _, name := range []string{"a-small", "b-large", "c-large", "d-small"} {
 		size := 1000
 		if strings.HasSuffix(name, "large") {
 			size = large
@@ -188,7 +192,7 @@ func captureOfConfigMaps(t *testing.T, large int, funcs interceptor.Funcs) (*Man
 
 func TestCaptureOfTooLargeObjectsFailsForGood(t *testing.T) {
 	ctx := context.Background()
-	r, cl, req := captureOfConfigMaps(t, 1_000_000, interceptor.Funcs{})
+	r, cl, req := captureOfConfigMaps(t, 1_100_000, interceptor.Funcs{})
 	for range 3 {
 		if result, err := r.Reconcile(ctx, req); err != nil || !result.IsZero() {
 			t.Fatalf("Reconcile() = %+v, %v; want no retry", result, err)
@@ -247,7 +251,7 @@ func TestCaptureOfTooLargeObjectsFailsForGood(t *testing.T) {
 func TestCaptureFailureIsRetriedUntilTheCheckpointHasIt(t *testing.T) {
 	ctx := context.Background()
 	refuse := true
-	r, cl, req := captureOfConfigMaps(t, 1_000_000, interceptor.Funcs{
+	r, cl, req := captureOfConfigMaps(t, 1_100_000, interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, c ctrlclient.Client, sub string, obj ctrlclient.Object, opts ...ctrlclient.SubResourceUpdateOption) error {
 			if cp, ok := obj.(*storagev1alpha1.ManifestCheckpoint); ok && refuse && meta.FindStatusCondition(cp.Status.Conditions, "Ready").Reason == "Failed" {
 				return errors.New("apiserver blip")
@@ -368,7 +372,7 @@ func TestFailedCaptureDeletesChunksOfAnEarlierAttempt(t *testing.T) {
 // Earlier versions ended a failed request without the name of its checkpoint.
 func TestFailedRequestOfAnEarlierVersionGetsItsCheckpointName(t *testing.T) {
 	ctx := context.Background()
-	r, cl, req := captureOfConfigMaps(t, 1_000_000, interceptor.Funcs{})
+	r, cl, req := captureOfConfigMaps(t, 1_100_000, interceptor.Funcs{})
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatal(err)
 	}
@@ -490,5 +494,100 @@ func TestTTLScanDoesNotDeleteAChangedRequest(t *testing.T) {
 	r.scanAndDeleteExpiredMCRs(ctx, cl)
 	if used == nil || used.ResourceVersion == nil || *used.ResourceVersion != mcr.ResourceVersion || used.UID == nil || *used.UID != mcr.UID {
 		t.Errorf("preconditions = %+v, want the version that was read", used)
+	}
+}
+
+// Two of the objects fit at the best compression level only. Everything else must be stored as before, or a capture
+// that an earlier version has started could not be continued.
+func TestInterruptedCaptureWithLargeObjectsIsContinued(t *testing.T) {
+	ctx := context.Background()
+	creations := 0
+	r, cl, req := captureOfConfigMaps(t, 900_000, interceptor.Funcs{
+		Create: func(ctx context.Context, c ctrlclient.WithWatch, obj ctrlclient.Object, opts ...ctrlclient.CreateOption) error {
+			if _, ok := obj.(*storagev1alpha1.ManifestCheckpointContentChunk); ok {
+				if creations++; creations == 3 {
+					return errors.New("apiserver blip")
+				}
+				obj.SetUID(types.UID(fmt.Sprintf("chunk-%d", creations)))
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	if _, err := r.Reconcile(ctx, req); err == nil {
+		t.Fatal("the capture is not interrupted")
+	}
+	before := map[int]storagev1alpha1.ManifestCheckpointContentChunk{}
+	for _, chunk := range storedChunks(t, cl) {
+		before[chunk.Spec.Index] = chunk
+	}
+	if len(before) != 2 {
+		t.Fatalf("%d chunks, want 2", len(before))
+	}
+
+	restarted, err := NewManifestCheckpointController(cl, cl, r.Scheme, logger.NewNop(), r.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	mcr := &storagev1alpha1.ManifestCaptureRequest{}
+	if err := cl.Get(ctx, req.NamespacedName, mcr); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := &storagev1alpha1.ManifestCheckpoint{}
+	if err := cl.Get(ctx, ctrlclient.ObjectKey{Name: mcr.Status.CheckpointName}, checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(checkpoint.Status.Conditions, "Ready") || len(checkpoint.Status.Chunks) != 4 {
+		t.Fatalf("checkpoint status = %+v, want four chunks and Ready", checkpoint.Status)
+	}
+	for i, info := range checkpoint.Status.Chunks {
+		chunk := &storagev1alpha1.ManifestCheckpointContentChunk{}
+		if err := cl.Get(ctx, ctrlclient.ObjectKey{Name: info.Name}, chunk); err != nil {
+			t.Fatal(err)
+		}
+		if old, ok := before[i]; ok && (chunk.Name != old.Name || chunk.UID != old.UID || chunk.Spec.Checksum != old.Spec.Checksum) {
+			t.Errorf("chunk %d has been replaced: %s %s, was %s %s", i, chunk.Name, chunk.UID, old.Name, old.UID)
+		}
+		if chunk.Spec.Checksum != info.Checksum || len(chunk.Spec.Data) > manifestchunk.MaxDataLength {
+			t.Errorf("chunk %d: checksum %s, want %s; %d characters", i, chunk.Spec.Checksum, info.Checksum, len(chunk.Spec.Data))
+		}
+		stored, err := base64.StdEncoding.DecodeString(chunk.Spec.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(stored))
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifests, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var objects []corev1.ConfigMap
+		if err := json.Unmarshal(manifests, &objects); err != nil {
+			t.Fatal(err)
+		}
+		size := 900_000
+		small := i == 0 || i == 3
+		if small {
+			size = 1000
+		}
+		if len(objects) != 1 || objects[0].Data["blob"] != incompressible(size) {
+			t.Errorf("chunk %d does not hold its object unchanged", i)
+		}
+		// What every earlier version writes.
+		var plain bytes.Buffer
+		w := gzip.NewWriter(&plain)
+		if _, err := w.Write(manifests); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if same := bytes.Equal(stored, plain.Bytes()); same != small {
+			t.Errorf("chunk %d stored at the default level: %v", i, same)
+		}
 	}
 }

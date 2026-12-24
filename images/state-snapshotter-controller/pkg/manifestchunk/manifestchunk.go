@@ -18,6 +18,8 @@ limitations under the License.
 package manifestchunk
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"fmt"
 )
@@ -35,10 +37,42 @@ const (
 	maxMessageBytes = 900
 )
 
+// Compress returns the gzip payload of a chunk. Objects are grouped into chunks by its size.
+func Compress(manifests []byte) ([]byte, error) {
+	return compress(manifests, gzip.DefaultCompression)
+}
+
+// CompressToFit is Compress for a finished chunk. A payload that does not fit, which only a single object can have, is
+// compressed again at the best level. It takes several times longer and hardly helps ordinary manifests, but by default
+// gzip gives up on Base64 of random data and stores it as is. The level depends on the manifests alone: a repeated
+// capture gets the same payload. The result can still be larger than MaxPayloadBytes.
+func CompressToFit(manifests []byte) ([]byte, error) {
+	payload, err := Compress(manifests)
+	if err != nil || len(payload) <= MaxPayloadBytes {
+		return payload, err
+	}
+	return compress(manifests, gzip.BestCompression)
+}
+
+func compress(manifests []byte, level int) ([]byte, error) {
+	var buf bytes.Buffer
+	w, err := gzip.NewWriterLevel(&buf, level)
+	if err != nil {
+		return nil, fmt.Errorf("create a gzip writer: %w", err)
+	}
+	if _, err := w.Write(manifests); err != nil {
+		return nil, fmt.Errorf("gzip write: %w", err)
+	}
+	if err := w.Close(); err != nil {
+		return nil, fmt.Errorf("gzip close: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 // TooLargeObject is an object that does not fit into a chunk even alone.
 type TooLargeObject struct {
 	Kind, Namespace, Name string
-	// PayloadBytes is the size of its gzip payload.
+	// PayloadBytes is the size of its gzip payload at the best level.
 	PayloadBytes int
 }
 

@@ -41,6 +41,7 @@ import (
 
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/storage/v1alpha1"
 	ssv1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/manifestchunk"
 )
 
 const (
@@ -308,7 +309,7 @@ func TestImportUpload_RejectsBadPayload(t *testing.T) {
 // An object that no chunk can hold is a permanent refusal, not a 500 the client would repeat, and leaves nothing.
 func TestImportUpload_RefusesTooLargeObjects(t *testing.T) {
 	ctx := context.Background()
-	random := make([]byte, 800_000)
+	random := make([]byte, 1000*1024)
 	rand.New(rand.NewSource(1)).Read(random)
 	payload := func(size int) []byte {
 		manifests, err := json.Marshal([]map[string]interface{}{
@@ -330,7 +331,7 @@ func TestImportUpload_RefusesTooLargeObjects(t *testing.T) {
 	cl := uploadTestClient(t, importModeSnapshot(true), importContent())
 	svc := NewImportUploadService(cl, NewKindScopes(testDiscovery()))
 
-	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(700*1024))
+	_, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(1000*1024))
 	assertAggStatus(t, err, http.StatusRequestEntityTooLarge)
 	if !strings.Contains(err.Error(), "Secret "+testSnapNS+"/large") || strings.Contains(err.Error(), "small") {
 		t.Errorf("error = %v, want it to name the large Secret alone", err)
@@ -354,18 +355,21 @@ func TestImportUpload_RefusesTooLargeObjects(t *testing.T) {
 		t.Errorf("a refused upload left childrenSnapshotRefs %v", snapshot.Status.ChildrenSnapshotRefs)
 	}
 
-	if _, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(500*1024)); err != nil {
-		t.Errorf("an object that fits is refused: %v", err)
+	// It fits at the best compression level only. The repeated upload finds the stored manifests.
+	for range 2 {
+		if _, err := svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(700*1024)); err != nil {
+			t.Fatalf("an object that fits is refused: %v", err)
+		}
 	}
 
 	// The stored manifests come first: whatever the size, others are a conflict.
-	_, err = svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(700*1024))
+	_, err = svc.Upload(ctx, coreSnapshotGVK(), testSnapNS, testSnapName, payload(1000*1024))
 	assertAggStatus(t, err, http.StatusConflict)
 }
 
 func TestUploadToContent_TooLargeObjects(t *testing.T) {
 	ctx := context.Background()
-	random := make([]byte, 700*1024)
+	random := make([]byte, 1000*1024)
 	rand.New(rand.NewSource(1)).Read(random)
 	manifests, err := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "Secret",
 		"metadata": map[string]interface{}{"name": "large", "namespace": testSnapNS}, "data": map[string]interface{}{"blob": random}}})
@@ -402,7 +406,7 @@ func TestImportUpload_RepeatIsNotCheckedForSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	random := make([]byte, 700*1024)
+	random := make([]byte, 1000*1024)
 	rand.New(rand.NewSource(1)).Read(random)
 	object, err := json.Marshal([]map[string]interface{}{{"apiVersion": "v1", "kind": "Secret",
 		"metadata": map[string]interface{}{"name": "large", "namespace": testSnapNS}, "data": map[string]interface{}{"blob": random}}})
@@ -421,7 +425,7 @@ func TestImportUpload_RepeatIsNotCheckedForSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gz, err := gzipBytes(payload)
+	gz, err := manifestchunk.Compress(payload)
 	if err != nil {
 		t.Fatal(err)
 	}

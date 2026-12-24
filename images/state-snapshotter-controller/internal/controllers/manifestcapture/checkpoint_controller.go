@@ -17,8 +17,6 @@ limitations under the License.
 package manifestcapture
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -949,7 +947,7 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 	createEmptyChunk := func() ([]storagev1alpha1.ChunkInfo, error) {
 		emptyJSON := []byte("[]")
 		// Get gzip bytes first for size calculation
-		gzipBytes, err := r.compressToBytes(emptyJSON)
+		gzipBytes, err := manifestchunk.Compress(emptyJSON)
 		if err != nil {
 			return nil, terminalCapturef("failed to compress empty chunk: %w", err)
 		}
@@ -1073,7 +1071,7 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 		}
 
 		// Compress to check actual size (compare gzip bytes, not base64 string)
-		gzipBytes, err := r.compressToBytes(testJSON)
+		gzipBytes, err := manifestchunk.Compress(testJSON)
 		if err != nil {
 			return nil, terminalCapturef("failed to compress test chunk: %w", err)
 		}
@@ -1089,8 +1087,12 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 
 			// Now check if single object exceeds limit
 			singleObjJSON, _ := json.Marshal([]interface{}{obj})
-			singleGzipBytes, err := r.compressToBytes(singleObjJSON)
+			singleGzipBytes, err := manifestchunk.Compress(singleObjJSON)
 			if err == nil && len(singleGzipBytes) > manifestchunk.MaxPayloadBytes {
+				if singleGzipBytes, err = manifestchunk.CompressToFit(singleObjJSON); err == nil && len(singleGzipBytes) <= manifestchunk.MaxPayloadBytes {
+					chunks = append(chunks, chunkData{objects: []interface{}{obj}})
+					continue
+				}
 				tooLarge = append(tooLarge, manifestchunk.TooLargeObject{
 					Kind:         objects[i].GetKind(),
 					Namespace:    objects[i].GetNamespace(),
@@ -1141,7 +1143,7 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 
 		// Compress and encode (each chunk has its own gzip, not a split of one global gzip)
 		// Get gzip bytes first for size calculation (SizeBytes should reflect etcd/apiserver object size)
-		gzipBytes, err := r.compressToBytes(chunkJSON)
+		gzipBytes, err := manifestchunk.CompressToFit(chunkJSON)
 		if err != nil {
 			return nil, terminalCapturef("failed to compress chunk %d: %w", i, err)
 		}
@@ -1255,20 +1257,6 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 	}
 
 	return chunkInfos, nil
-}
-
-// compressToBytes compresses data with gzip and returns the compressed bytes.
-// This is used for size checking against MaxChunkSizeBytes limit.
-func (r *ManifestCheckpointController) compressToBytes(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
-	if _, err := gw.Write(data); err != nil {
-		return nil, fmt.Errorf("failed to write to gzip: %w", err)
-	}
-	if err := gw.Close(); err != nil {
-		return nil, fmt.Errorf("failed to close gzip: %w", err)
-	}
-	return buf.Bytes(), nil
 }
 
 // normalizeObjectForJSON normalizes an object to ensure it's a pure map[string]interface{}
