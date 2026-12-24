@@ -79,6 +79,19 @@ func (r *SnapshotContentController) reconcileDataLegProjection(ctx context.Conte
 		owner.GetObjectKind().GroupVersionKind().Kind == snapshot.KindVolumeSnapshot,
 		usecase.IsUnstructuredImportMode(owner),
 	)
+	requeue, termReason, termMessage, pendingDetail, err = r.projectDataLeg(ctx, scenario, contentObj, owner, ownerNamespace)
+	if err != nil || termReason != "" || (scenario != dataleg.NativeCapture && scenario != dataleg.DomainCapture) {
+		return requeue, termReason, termMessage, pendingDetail, err
+	}
+	incomplete, termMessage, err := r.completeVolumeMetadataFromCapturedPVC(ctx, contentObj.GetName())
+	if termMessage != "" {
+		termReason = snapshot.ReasonManifestCheckpointFailed
+	}
+	return requeue || incomplete, termReason, termMessage, pendingDetail, err
+}
+
+// projectDataLeg takes the route of the scenario, see reconcileDataLegProjection.
+func (r *SnapshotContentController) projectDataLeg(ctx context.Context, scenario dataleg.Scenario, contentObj, owner *unstructured.Unstructured, ownerNamespace string) (requeue bool, termReason string, termMessage string, pendingDetail string, err error) {
 	switch scenario {
 	case dataleg.NativeCapture, dataleg.NativeImport:
 		// Native-CSI data leg: the VolumeSnapshot IS the volume capture; project from its bound VSC.

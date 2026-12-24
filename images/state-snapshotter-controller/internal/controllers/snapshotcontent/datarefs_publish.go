@@ -47,8 +47,8 @@ import (
 // It mutates and returns the same slice. A transient read error is returned so the caller requeues
 // instead of publishing partial metadata (which would otherwise be frozen by the steady-state coverage
 // gate). Only a genuinely-gone source PVC (NotFound) is tolerated: it is logged and its binding's
-// metadata is left empty, since there is nothing left to read. A live PVC that carries the source name but
-// a different UID is treated the same way — it is a different volume (see below).
+// metadata is left empty; for a capture completeVolumeMetadataFromCapturedPVC fills it later. A live PVC that
+// carries the source name but a different UID is treated the same way — it is a different volume (see below).
 func EnrichDataBindingsWithVolumeMetadata(ctx context.Context, c client.Client, direct client.Reader, bindings []storagev1alpha1.SnapshotDataBinding) ([]storagev1alpha1.SnapshotDataBinding, error) {
 	if direct == nil {
 		direct = c
