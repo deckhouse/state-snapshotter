@@ -5,7 +5,9 @@ summary: ""
 highlights: []
 
 # Optional sections — delete rather than leave empty.
-# new_features: []
+new_features:
+  - "Users with the `Editor` access level and the namespace `manager` role can now restore from a `Snapshot` if they can read every object in it. Otherwise the request fails with `403` and lists the kinds that cannot be read, without object names. Previously restoring required the `Admin` access level or the `admin` role."
+  - "The API for reading a `Snapshot` for restore can now return only the objects the caller can read: add `unreadable=omit` to the request. The response tells whether it is complete and lists the omitted kinds."
 improvements:
   - "A snapshot can now hold a larger object with data that does not compress, such as a Secret with an archive: up to about 760 KiB of such data instead of 570 KiB."
 fixes:
@@ -16,10 +18,12 @@ fixes:
   - "Uploading manifests to the `SnapshotContent` of a snapshot in `Capture` mode is now rejected with `409`. Previously the request succeeded and left an unused `ManifestCheckpoint`."
   - "Uploading manifests to an imported snapshot node that already has other manifests is now rejected with `409`. Previously the request succeeded, but the stored manifests did not change. A retry with the same manifests still succeeds."
 security:
+  - "Reading a `Snapshot` for restore no longer shows objects the caller cannot read directly. The check is skipped only for a caller who may download the manifests of the same snapshot, for example with the `Admin` access level, the `admin` role or the backup agent role."
   - "Uploading cluster-scoped objects, such as `ClusterRoleBinding`, to an imported snapshot is now rejected with `400`, even if the object sets `metadata.namespace`. One `Namespace` in the root `Snapshot` node is still accepted. Such objects in archives uploaded earlier are left out of the manifests prepared for restore, with a warning in the controller log. The same applies to an object of an archive that has an `items` list, and to an object of a captured snapshot whose `items` contain a cluster-scoped object."
 # breaking: []
 upgrade_notes:
-  - "Reading manifests prepared for restore from an imported snapshot now fails with `409` if the cluster does not serve the kind of an object in it. Snapshots captured in the same cluster are not affected. Install the module or the CRD that provides the kind and repeat the request."
+  - "If a ServiceAccount is bound only to the `restore_snapshots` role, without `download_snapshots`, reading a `Snapshot` for restore now fails with `403` when the snapshot contains objects the ServiceAccount cannot read. Bind the `download_snapshots` role as well, or grant the right to read these kinds."
+  - "Reading manifests prepared for restore from an imported snapshot now fails with `409` if the cluster does not serve the kind of an object in it. Snapshots captured in the same cluster are not affected. For a caller without the right to download manifests, reading any snapshot with such an object fails with `403`. Install the module or the CRD that provides the kind and repeat the request."
 # known_issues: []
 # docs: []
 # dependencies:

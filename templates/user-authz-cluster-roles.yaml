@@ -33,6 +33,12 @@ rules:
   verbs:
   - create
   - delete
+- apiGroups:
+  - subresources.state-snapshotter.deckhouse.io
+  resources:
+  - snapshots/manifests-with-data-restoration
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -46,7 +52,6 @@ rules:
   - subresources.state-snapshotter.deckhouse.io
   resources:
   - snapshots/manifests-download
-  - snapshots/manifests-with-data-restoration
   verbs:
   - get
 - apiGroups:

@@ -129,10 +129,12 @@ resources:
     resource: snapshots/manifests-with-data-restoration
     scope: Namespaced
     namespace:
+      restore_readable_objects:
+        - get
       restore_snapshots:
         - get
     legacy:
-      Admin:
+      Editor:
         - get
   - group: subresources.storage-foundation.deckhouse.io
     resource: volumesnapshots/manifests-and-children-refs-upload
@@ -198,6 +200,14 @@ capabilities:
     description:
       en: Create and delete Snapshot objects in a namespace; the controller creates and removes the child nodes of the tree.
       ru: Создание и удаление объектов Snapshot в пространстве имён; дочерние узлы дерева создаёт и удаляет контроллер.
+  namespace.restore_readable_objects:
+    level: manager
+    title:
+      en: 'Module state-snapshotter: restore objects the subject can read'
+      ru: 'Модуль state-snapshotter: восстановление объектов, доступных субъекту для чтения'
+    description:
+      en: Read a Snapshot subtree in one response for restoration, if the subject can read every object in it directly.
+      ru: Чтение поддерева Snapshot одним ответом для восстановления, если субъект может прочитать каждый объект в нём напрямую.
   namespace.restore_snapshots:
     level: admin
     labels:

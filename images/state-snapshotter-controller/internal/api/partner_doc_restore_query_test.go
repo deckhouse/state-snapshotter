@@ -25,7 +25,7 @@ package api //nolint:revive // package name matches internal/api directory
 // The promise is easy to un-make by accident: an unknown query parameter is not rejected by an
 // aggregated apiserver, so a handler that started reading one again would change where answers are
 // addressed while every existing caller kept working. So this guard asserts three things at once — that
-// NEITHER file names a query parameter of this read; that a request which tries to address the output into
+// both files name only the query parameter they teach, documentedRestoreQueryParam; that a request which tries to address the output into
 // another namespace is refused with 400 rather than quietly answered elsewhere, while the addressed
 // Snapshot's own namespace is still served; and that both files NAME that refusal.
 //
@@ -141,6 +141,10 @@ var partnerDocStatusCodeRE = regexp.MustCompile("`([1-5][0-9]{2})`")
 // a URL alike.
 const removedRestoreQueryParam = "targetNamespace"
 
+// documentedRestoreQueryParam is the one parameter of the read both files teach. It does not address the
+// output anywhere: it chooses between a refusal and a partial answer.
+const documentedRestoreQueryParam = "unreadable"
+
 // partnerDocQueryParamName returns the parameter name out of one partnerDocQueryParamRE match. The pattern
 // has one alternative per word order, so exactly one of its two groups is filled and the other is empty.
 func partnerDocQueryParamName(match []string) string {
@@ -151,7 +155,7 @@ func partnerDocQueryParamName(match []string) string {
 }
 
 // TestPartnerDocRestoreReadTakesNoQueryNamespace proves the restoration read has no caller-chosen target
-// namespace, on both sides at once: the section names no query parameter, and a request passing the name
+// namespace, on both sides at once: the section names no parameter but the documented one, and a request passing the name
 // that was removed cannot move the answer — a foreign namespace is refused with 400, and the addressed
 // Snapshot's own namespace is served and is where the objects come back addressed. Then it closes the
 // loop back onto the document: the status served is the status both files name. The behavioural half is
@@ -159,8 +163,8 @@ func partnerDocQueryParamName(match []string) string {
 // would pass the first and fail the second.
 //
 // LIMIT: the namespace parameter, in the two files of the backup integration document only. The
-// endpoint's other query parameters (scope and the object filter) are real, appear nowhere in this
-// document, and are pinned next to the parser that decides them. And docs/USER_GUIDE*.md describes the
+// endpoint's other query parameters (scope and the object filter) are real, are not taught as parameters
+// in this document, and are pinned next to the parser that decides them. And docs/USER_GUIDE*.md describes the
 // same endpoint in the same terms — that the caller cannot choose where the objects land, and that a
 // request trying to is refused — without being covered here; widening the scope of this guard to a second
 // document is a decision of its own, so for now those two files are held by review.
@@ -201,16 +205,16 @@ func TestPartnerDocRestoreReadTakesNoQueryNamespace(t *testing.T) {
 	}
 	t.Logf("query-parameter pattern proven on %d control form(s)", len(partnerDocQueryParamControls))
 	for _, doc := range docs {
-		// The section names NO query parameter, of any name. The document says how to use the read, not
-		// what it used to take: a client that follows it never sends a namespace, so the refusal below is
-		// a guard rail it cannot hit, and describing the guard rail would only teach the name back.
+		// The section names exactly the parameters it teaches, and a namespace is not among them. A client
+		// that follows it never sends one, so the refusal below is a guard rail it cannot hit, and
+		// describing the guard rail would only teach the name back.
 		names := map[string]bool{}
 		for _, match := range partnerDocQueryParamRE.FindAllStringSubmatch(docsSection(t, doc.name, docsReadFile(t, doc.file), doc.heading), -1) {
 			names[partnerDocQueryParamName(match)] = true
 		}
-		if len(names) != 0 {
-			t.Errorf("%s names query parameter(s) %s of the restoration read in %q; the read takes no namespace from its caller, so either it grew one and this guard needs replacing, or the sentence describes something that does not exist",
-				doc.name, docsSortedKeys(names), doc.heading)
+		if len(names) != 1 || !names[documentedRestoreQueryParam] {
+			t.Errorf("%s names query parameter(s) %q of the restoration read in %q, want only %q; the read takes no namespace from its caller, so either it grew a parameter and this guard needs it, or the sentence describes something that does not exist",
+				doc.name, docsSortedKeys(names), doc.heading, documentedRestoreQueryParam)
 		}
 		// The removed name is checked separately, as a bare substring over the WHOLE file: the pattern
 		// above sees only one shape, and "you may pass the query parameter targetNamespace to name it" is
@@ -261,7 +265,9 @@ func TestPartnerDocRestoreReadTakesNoQueryNamespace(t *testing.T) {
 	// or name only codes the endpoint does not serve here.
 	for _, doc := range docs {
 		codes := map[string]bool{}
-		for _, match := range partnerDocStatusCodeRE.FindAllStringSubmatch(docsSection(t, doc.name, docsReadFile(t, doc.file), doc.heading), -1) {
+		// Without the subsections: they name the same code for an unknown parameter value.
+		section, _, _ := strings.Cut(docsSection(t, doc.name, docsReadFile(t, doc.file), doc.heading), "\n### ")
+		for _, match := range partnerDocStatusCodeRE.FindAllStringSubmatch(section, -1) {
 			codes[match[1]] = true
 		}
 		if !codes[strconv.Itoa(resp.StatusCode)] {
@@ -270,6 +276,6 @@ func TestPartnerDocRestoreReadTakesNoQueryNamespace(t *testing.T) {
 		}
 	}
 
-	t.Logf("checked %d file(s): each names no query parameter of the restoration read and does not mention %q anywhere; a foreign value is refused with %d, the equal value is still served, and both files name that status",
+	t.Logf("checked %d file(s): each names only the documented query parameter of the restoration read and does not mention %q anywhere; a foreign value is refused with %d, the equal value is still served, and both files name that status",
 		len(docs), removedRestoreQueryParam, resp.StatusCode)
 }

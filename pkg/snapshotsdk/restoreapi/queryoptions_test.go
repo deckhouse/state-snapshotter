@@ -26,7 +26,7 @@ import (
 )
 
 // TestParseQueryOptions_Validation is the query contract table: valid inputs map to the expected
-// transform.Options, and every invalid combination is an ErrBadRequest. Each of the four rules is listed
+// transform.Options, and every invalid combination is an ErrBadRequest. Each of the five rules is listed
 // with its own case (and each rejection case violates exactly ONE of them), so removing a single rule
 // from the parser reddens its own case rather than a neighbour's.
 func TestParseQueryOptions_Validation(t *testing.T) {
@@ -38,6 +38,7 @@ func TestParseQueryOptions_Validation(t *testing.T) {
 		wantKind   string
 		wantName   string
 		wantAPIVer string
+		wantOmit   bool
 	}{
 		{name: "no params -> subtree", query: "", wantScope: transform.ScopeSubtree},
 		{name: "explicit subtree", query: "scope=subtree", wantScope: transform.ScopeSubtree},
@@ -45,7 +46,14 @@ func TestParseQueryOptions_Validation(t *testing.T) {
 		{name: "node + filter", query: "scope=node&kind=ConfigMap&name=app", wantScope: transform.ScopeNode, wantKind: "ConfigMap", wantName: "app"},
 		{name: "node + filter + apiVersion", query: "scope=node&kind=Gadget&name=g&apiVersion=a.example.com/v1", wantScope: transform.ScopeNode, wantKind: "Gadget", wantName: "g", wantAPIVer: "a.example.com/v1"},
 		{name: "targetNamespace ignored by parser", query: "scope=node&targetNamespace=x", wantScope: transform.ScopeNode},
+		{name: "omit unreadable", query: "unreadable=omit", wantScope: transform.ScopeSubtree, wantOmit: true},
+		{name: "omit unreadable + filter", query: "scope=node&kind=ConfigMap&name=app&unreadable=omit", wantScope: transform.ScopeNode, wantKind: "ConfigMap", wantName: "app", wantOmit: true},
 
+		{name: "unknown unreadable", query: "unreadable=skip", wantErr: true},
+		{name: "empty unreadable", query: "unreadable=", wantErr: true},
+		{name: "unreadable without a value", query: "unreadable", wantErr: true},
+		{name: "unknown unreadable behind a known one", query: "unreadable=omit&unreadable=skip", wantErr: true},
+		{name: "unreadable in another case", query: "unreadable=Omit", wantErr: true},
 		{name: "unknown scope", query: "scope=bogus", wantErr: true},
 		{name: "kind without name", query: "scope=node&kind=ConfigMap", wantErr: true},
 		{name: "name without kind", query: "scope=node&name=app", wantErr: true},
@@ -68,6 +76,9 @@ func TestParseQueryOptions_Validation(t *testing.T) {
 			}
 			if opts.Scope != tc.wantScope {
 				t.Fatalf("scope = %q, want %q", opts.Scope, tc.wantScope)
+			}
+			if opts.OmitUnreadable != tc.wantOmit {
+				t.Fatalf("OmitUnreadable = %v, want %v", opts.OmitUnreadable, tc.wantOmit)
 			}
 			if opts.FilterKind != tc.wantKind || opts.FilterName != tc.wantName || opts.FilterAPIVersion != tc.wantAPIVer {
 				t.Fatalf("filter = %q/%q/%q, want %q/%q/%q", opts.FilterKind, opts.FilterName, opts.FilterAPIVersion, tc.wantKind, tc.wantName, tc.wantAPIVer)

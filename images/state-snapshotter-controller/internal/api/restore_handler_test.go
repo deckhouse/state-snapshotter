@@ -32,7 +32,7 @@ import (
 
 func TestRestoreHandler_RoutingInvalidPaths(t *testing.T) {
 	log := logger.NewNop()
-	handler := NewRestoreHandler(nil, nil, log, nil, nil)
+	handler := NewRestoreHandler(nil, nil, log, nil, nil, nil)
 	mux := http.NewServeMux()
 	handler.SetupRoutes(mux)
 	server := httptest.NewServer(mux)
@@ -65,7 +65,7 @@ func TestRestoreHandler_RoutingInvalidPaths(t *testing.T) {
 // on a GET).
 func TestRestoreHandler_GenericDomainSubresourcesRemoved(t *testing.T) {
 	log := logger.NewNop()
-	handler := NewRestoreHandler(nil, nil, log, nil, nil)
+	handler := NewRestoreHandler(nil, nil, log, nil, nil, nil)
 	mux := http.NewServeMux()
 	handler.SetupRoutes(mux)
 	server := httptest.NewServer(mux)
@@ -143,7 +143,7 @@ func TestRestoreHandler_BackRefMismatchIsForbidden(t *testing.T) {
 
 func TestRestoreHandler_ListSnapshotsMethodNotAllowed(t *testing.T) {
 	log := logger.NewNop()
-	handler := NewRestoreHandler(nil, nil, log, nil, nil)
+	handler := NewRestoreHandler(nil, nil, log, nil, nil, nil)
 	mux := http.NewServeMux()
 	handler.SetupRoutes(mux)
 	server := httptest.NewServer(mux)
@@ -177,7 +177,7 @@ func TestRestoreHandler_ListSnapshotsMethodNotAllowed(t *testing.T) {
 // of both methods, are TestRestoreHandler_GenericDomainSubresourcesRemoved's subject.
 func TestRestoreHandler_ForeignGVRRefusalNamesNoGroup(t *testing.T) {
 	log := logger.NewNop()
-	handler := NewRestoreHandler(nil, nil, log, nil, nil)
+	handler := NewRestoreHandler(nil, nil, log, nil, nil, nil)
 	mux := http.NewServeMux()
 	handler.SetupRoutes(mux)
 	server := httptest.NewServer(mux)

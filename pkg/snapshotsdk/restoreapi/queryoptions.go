@@ -32,20 +32,24 @@ import (
 	"github.com/deckhouse/state-snapshotter/pkg/snapshotsdk/transform"
 )
 
+// unreadableOmit is the value of the unreadable parameter that asks for a RestoreManifests.
+const unreadableOmit = "omit"
+
 // ParseQueryOptions reads and validates the manifests-with-data-restoration query parameters (scope,
-// kind, name, apiVersion) into the transform.Options subset they control. The snapshot identity is
+// kind, name, apiVersion, unreadable) into the transform.Options subset they control. The snapshot identity is
 // orthogonal and set by the caller from the request path. There is deliberately NO namespace parameter:
 // a subtree is compiled into the namespace of the node addressed, and a server that adds one of its own
 // makes the same query mean different things on different groups — the one thing this package exists to
 // prevent.
 //
-// Every validation failure is an ErrBadRequest (the status mapping turns it into 400), and the four rules
+// Every validation failure is an ErrBadRequest (the status mapping turns it into 400), and the five rules
 // are checked separately so a client learns which one it broke:
 //   - unknown scope value;
 //   - kind without name, or name without kind;
 //   - apiVersion without kind;
 //   - any object filter (kind/name/apiVersion) together with scope != node (the object filter is valid
-//     only with scope=node, where the output is a single node's manifests).
+//     only with scope=node, where the output is a single node's manifests);
+//   - unknown unreadable value: ignoring it would answer in a form the client did not ask for.
 func ParseQueryOptions(r *http.Request) (transform.Options, error) {
 	q := r.URL.Query()
 	scope := q.Get("scope")
@@ -71,6 +75,15 @@ func ParseQueryOptions(r *http.Request) (transform.Options, error) {
 	}
 	if (kind != "" || apiVersion != "") && opts.Scope != transform.ScopeNode {
 		return transform.Options{}, fmt.Errorf("%w: object filter (kind/name/apiVersion) is only allowed with scope=node", transform.ErrBadRequest)
+	}
+
+	// Every value counts, an empty one too: the parameter changes the form of the answer, so a client must
+	// not get the default form after naming it.
+	for _, unreadable := range q["unreadable"] {
+		if unreadable != unreadableOmit {
+			return transform.Options{}, fmt.Errorf("%w: unknown unreadable %q (want %q)", transform.ErrBadRequest, unreadable, unreadableOmit)
+		}
+		opts.OmitUnreadable = true
 	}
 
 	opts.FilterKind = kind

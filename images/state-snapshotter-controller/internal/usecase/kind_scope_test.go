@@ -19,6 +19,7 @@ package usecase
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -132,5 +133,36 @@ func TestKindScopes(t *testing.T) {
 	d.served["absent.io/v1"] = []metav1.APIResource{{Name: "widgets", Kind: "Widget"}}
 	if got, err := scopes()(ctx, schema.FromAPIVersionAndKind("absent.io/v1", "Widget")); err != nil || got != KindClusterScoped {
 		t.Errorf("new request: got %v, %v, want cluster-scoped", got, err)
+	}
+}
+
+func TestKindResources(t *testing.T) {
+	ctx := context.Background()
+	d := testDiscovery()
+	d.served["twice.io/v1"] = []metav1.APIResource{
+		{Name: "widgets", Kind: "Widget", Namespaced: true},
+		{Name: "widgets/status", Kind: "Widget", Namespaced: true},
+		{Name: "widgetviews", Kind: "Widget", Namespaced: true},
+	}
+	lookup := NewKindResources(d)()
+	for _, tc := range []struct {
+		gv, kind string
+		want     []string
+	}{
+		{"v1", "ConfigMap", []string{"configmaps"}},
+		{"rbac.authorization.k8s.io/v1beta1", "RoleBinding", []string{"rolebindings"}},
+		{"twice.io/v1", "Widget", []string{"widgets", "widgetviews"}},
+		{"v1", "Namespace", nil},
+		{"v1", "Eviction", nil},
+		{"absent.io/v1", "Widget", nil},
+		{"../v1", "Widget", nil},
+	} {
+		got, err := lookup(ctx, schema.FromAPIVersionAndKind(tc.gv, tc.kind))
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("%s %s: got %v, %v, want %v", tc.gv, tc.kind, got, err, tc.want)
+		}
+	}
+	if got, err := lookup(ctx, schema.FromAPIVersionAndKind("broken.io/v1", "Widget")); err == nil || got != nil {
+		t.Errorf("a discovery failure must not look like a kind that is not served, got %v", got)
 	}
 }

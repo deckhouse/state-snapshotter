@@ -51,12 +51,13 @@ type Server struct {
 // (nil disables delegation; encountering a domain node then fails closed)
 // isDomainKind: reports which snapshot kinds are domain-owned so the restore compiler delegates them
 // kindScopes: tells cluster-scoped kinds from namespaced ones on upload and restore
+// kindResources: names the resource of a kind, to check whether a caller may read a captured object
 // tlsCertFile/tlsKeyFile: serving cert/key for the aggregated apiserver (required at Start)
 //
 // Authentication (front-proxy requestheader + TokenReview) and authorization (SubjectAccessReview) are
 // provided by genericapiserver's delegated authn/authz, wired in Start; NewServer only assembles the
 // route handlers so it stays cheap and unit-testable (no port bind, no in-cluster lookup).
-func NewServer(addr string, _ client.Client, directClient client.Client, logger logger.Logger, graphRegistry snapshotgraphregistry.LiveReader, domainRestorer restore.DomainSubtreeRestorer, isDomainKind func(kind string) bool, kindScopes usecase.KindScopes, tlsCertFile, tlsKeyFile string) *Server {
+func NewServer(addr string, _ client.Client, directClient client.Client, logger logger.Logger, graphRegistry snapshotgraphregistry.LiveReader, domainRestorer restore.DomainSubtreeRestorer, isDomainKind func(kind string) bool, kindScopes usecase.KindScopes, kindResources usecase.KindResources, tlsCertFile, tlsKeyFile string) *Server {
 	// Create archive service with directClient for all operations
 	// directClient is used for both ManifestCheckpoint and chunks to avoid informer requirements
 	archiveService := usecase.NewArchiveService(directClient, directClient, logger)
@@ -69,7 +70,7 @@ func NewServer(addr string, _ client.Client, directClient client.Client, logger 
 	restoreService := restore.NewService(directClient, archiveService, domainRestorer, isDomainKind, kindScopes, logger)
 	nsAgg := usecase.NewAggregatedNamespaceManifests(directClient, archiveService, graphRegistry)
 	importUpload := usecase.NewImportUploadService(directClient, kindScopes)
-	restoreHandler := NewRestoreHandler(directClient, restoreService, logger, nsAgg, importUpload)
+	restoreHandler := NewRestoreHandler(directClient, restoreService, logger, nsAgg, importUpload, kindResources)
 
 	// Setup routes
 	mux := http.NewServeMux()

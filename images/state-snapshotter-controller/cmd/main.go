@@ -606,7 +606,7 @@ func main() {
 	isOutOfProcessDomainKind := func(kind string) bool {
 		return unifiedbootstrap.IsOutOfProcessDomainSnapshotKind(graphRegProvider.Current(), kind)
 	}
-	apiServer := api.NewServer(apiAddr, directClient, directClient, log, graphRegProvider, domainRestoreClient, isOutOfProcessDomainKind, usecase.NewKindScopes(discoveryClient), apiTLSCertFile, apiTLSKeyFile)
+	apiServer := api.NewServer(apiAddr, directClient, directClient, log, graphRegProvider, domainRestoreClient, isOutOfProcessDomainKind, usecase.NewKindScopes(discoveryClient), usecase.NewKindResources(discoveryClient), apiTLSCertFile, apiTLSKeyFile)
 
 	mainLog.Info("starting state-snapshotter-controller", "apiAddr", apiAddr)
 

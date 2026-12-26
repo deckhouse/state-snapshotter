@@ -1,0 +1,53 @@
+{{- if eq (include "state-snapshotter.rbacv2_new_scheme" .) "true" }}
+# Restore from a Snapshot with no more access than the subject already has. The endpoint is the one
+# restore_snapshots grants, but the server answers a subject without snapshots/manifests-download only if
+# it can read every object of the answer directly, so this role opens nothing new.
+#
+# Volume nodes are absent on purpose: their endpoint belongs to the module that owns the VolumeSnapshot, and
+# the grant may be added only once that module checks the objects too.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    heritage: deckhouse
+    module: state-snapshotter
+    rbac.deckhouse.io/aggregate-to-namespace-as: manager
+    rbac.deckhouse.io/kind: capability
+    rbac.deckhouse.io/capability: "namespace-capability.state-snapshotter.restore_readable_objects"
+    rbac.deckhouse.io/scope: namespace
+  name: d8:namespace-capability:state-snapshotter:restore_readable_objects
+  annotations:
+    en.meta.deckhouse.io/title: "Module state-snapshotter: restore objects the subject can read"
+    ru.meta.deckhouse.io/title: "Модуль state-snapshotter: восстановление объектов, доступных субъекту для чтения"
+    en.meta.deckhouse.io/description: "Read a Snapshot subtree in one response for restoration, if the subject can read every object in it directly."
+    ru.meta.deckhouse.io/description: "Чтение поддерева Snapshot одним ответом для восстановления, если субъект может прочитать каждый объект в нём напрямую."
+rules:
+  - apiGroups:
+      - subresources.state-snapshotter.deckhouse.io
+    resources:
+      - snapshots/manifests-with-data-restoration
+    verbs:
+      - get
+{{- else }}
+# Restore from a Snapshot with no more access than the subject already has. The endpoint is the one
+# restore_snapshots grants, but the server answers a subject without snapshots/manifests-download only if
+# it can read every object of the answer directly, so this role opens nothing new.
+#
+# Volume nodes are absent on purpose: their endpoint belongs to the module that owns the VolumeSnapshot, and
+# the grant may be added only once that module checks the objects too.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    heritage: deckhouse
+    module: state-snapshotter
+    rbac.deckhouse.io/kind: use
+  name: d8:use:capability:module:state-snapshotter:restore_readable_objects
+rules:
+  - apiGroups:
+      - subresources.state-snapshotter.deckhouse.io
+    resources:
+      - snapshots/manifests-with-data-restoration
+    verbs:
+      - get
+{{- end }}

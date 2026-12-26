@@ -18,7 +18,6 @@ package restore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -33,6 +32,7 @@ import (
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/storage/v1alpha1"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/usecase"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/snapshot"
+	"github.com/deckhouse/state-snapshotter/pkg/snapshotsdk/restoreapi"
 	"github.com/deckhouse/state-snapshotter/pkg/snapshotsdk/transform"
 )
 
@@ -74,6 +74,9 @@ func NewService(kubeClient client.Client, archiveService *usecase.ArchiveService
 // opts.Scope selects the depth: ScopeSubtree (default) walks the whole run-tree; ScopeNode resolves and
 // compiles ONLY the root node (children are not read). An object filter (opts.FilterKind/Name) further
 // narrows the output to a single object (valid only with ScopeNode; enforced by the handler).
+//
+// The output is not checked against the rights of the caller: it is for a caller who may download the
+// manifests of the snapshot anyway. Everyone else is served by BuildReadableManifests.
 func (s *Service) BuildManifestsWithDataRestoration(ctx context.Context, opts Options) ([]byte, error) {
 	root, err := s.resolveRoot(ctx, opts)
 	if err != nil {
@@ -93,7 +96,7 @@ func (s *Service) BuildManifestsWithDataRestoration(ctx context.Context, opts Op
 		}
 	}
 
-	return marshalObjects(objects)
+	return encodeOutput(restoreapi.ReadableObjects{Objects: objects}, opts)
 }
 
 // resolveRoot resolves the addressed root node at the depth opts.Scope asks for: ScopeNode reads the
@@ -160,6 +163,9 @@ func (s *Service) compileNode(ctx context.Context, node *RestoreNode, check outp
 type outputCheck struct {
 	lookup usecase.KindScopeLookup
 	opts   Options
+	// keepUnserved leaves an object of a kind the cluster does not serve to the access check that follows,
+	// which refuses it without naming it.
+	keepUnserved bool
 }
 
 // skips reports whether the object filter discards obj later, so that it must not fail the request.
@@ -261,6 +267,9 @@ func (s *Service) keepNamespaced(ctx context.Context, node *RestoreNode, objects
 			continue
 		case !captured && lookupErr != nil:
 			return nil, fmt.Errorf("%w: cannot check %s %q of %s: %v", ErrUnavailable, gvk.Kind, obj.GetName(), nodeSubject(node), lookupErr)
+		case !captured && check.keepUnserved:
+			kept = append(kept, *obj)
+			continue
 		case !captured:
 			return nil, fmt.Errorf(
 				"%w: %s contains %s %q, but the cluster does not serve kind %s of %s: install the module or the CRD that provides it",
@@ -436,11 +445,14 @@ func (s *Service) compileDomainNode(ctx context.Context, node *RestoreNode) (Nod
 	return NodeResult{Node: node, Objects: objects}, nil
 }
 
-func marshalObjects(objects []unstructured.Unstructured) ([]byte, error) {
+func encodeOutput(output restoreapi.ReadableObjects, opts Options) ([]byte, error) {
+	if len(output.UnreadableKinds) > 0 && !opts.OmitUnreadable {
+		// Refused for the caller's rights whatever else is wrong with the output.
+		return restoreapi.EncodeOutput(output, opts)
+	}
 	seen := make(map[string]struct{})
-	raw := make([]map[string]interface{}, 0, len(objects))
-	for i := range objects {
-		obj := objects[i]
+	for i := range output.Objects {
+		obj := &output.Objects[i]
 		namespace := obj.GetNamespace()
 		if namespace == "" {
 			namespace = "_cluster"
@@ -450,11 +462,6 @@ func marshalObjects(objects []unstructured.Unstructured) ([]byte, error) {
 			return nil, fmt.Errorf("%w: duplicate object %s", ErrContractViolation, key)
 		}
 		seen[key] = struct{}{}
-		raw = append(raw, obj.Object)
 	}
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to serialize manifests: %w", err)
-	}
-	return data, nil
+	return restoreapi.EncodeOutput(output, opts)
 }

@@ -27,6 +27,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/deckhouse/state-snapshotter/pkg/snapshotsdk/restoreapi"
 )
 
 // KindScope is where the cluster keeps objects of a kind.
@@ -58,10 +60,19 @@ const kindDiscoveryTimeout = 10 * time.Second
 
 // NewKindScopes reads scopes from the API server.
 func NewKindScopes(discovery KindDiscovery) KindScopes {
-	return func() KindScopeLookup {
-		l := &kindScopeLookup{discovery: discovery, resources: map[string][]metav1.APIResource{}, failed: map[string]error{}}
-		return l.scope
-	}
+	return func() KindScopeLookup { return newKindScopeLookup(discovery).scope }
+}
+
+// KindResources starts the lookup of the resources of one request, with the lifetime of KindScopes.
+type KindResources func() restoreapi.KindResourceLookup
+
+// NewKindResources reads the namespaced resources of kinds from the API server.
+func NewKindResources(discovery KindDiscovery) KindResources {
+	return func() restoreapi.KindResourceLookup { return newKindScopeLookup(discovery).namespacedResources }
+}
+
+func newKindScopeLookup(discovery KindDiscovery) *kindScopeLookup {
+	return &kindScopeLookup{discovery: discovery, resources: map[string][]metav1.APIResource{}, failed: map[string]error{}}
 }
 
 type kindScopeLookup struct {
@@ -76,31 +87,60 @@ type kindScopeLookup struct {
 }
 
 func (l *kindScopeLookup) scope(ctx context.Context, gvk schema.GroupVersionKind) (KindScope, error) {
-	if !validGroupVersion(gvk.GroupVersion()) {
-		return KindUnknown, nil
+	served, err := l.served(ctx, gvk)
+	if err != nil || len(served) == 0 {
+		return KindUnknown, err
 	}
-	scope, err := l.scopeInVersion(ctx, gvk)
-	if err != nil || scope != KindUnknown {
-		return scope, err
+	for i := range served {
+		if !served[i].Namespaced {
+			return KindClusterScoped, nil
+		}
+	}
+	return KindNamespaced, nil
+}
+
+func (l *kindScopeLookup) namespacedResources(ctx context.Context, gvk schema.GroupVersionKind) ([]string, error) {
+	served, err := l.served(ctx, gvk)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(served))
+	for i := range served {
+		if !served[i].Namespaced {
+			return nil, nil
+		}
+		names = append(names, served[i].Name)
+	}
+	return names, nil
+}
+
+// served returns the resources of a kind, nothing for a kind the cluster does not serve.
+func (l *kindScopeLookup) served(ctx context.Context, gvk schema.GroupVersionKind) ([]metav1.APIResource, error) {
+	if !validGroupVersion(gvk.GroupVersion()) {
+		return nil, nil
+	}
+	served, err := l.servedInVersion(ctx, gvk)
+	if err != nil || len(served) > 0 {
+		return served, err
 	}
 	// The version may be retired while the kind is still served. Its scope is the same in all versions.
 	versions, err := l.groupVersions(ctx, gvk.Group)
 	if err != nil {
-		return KindUnknown, err
+		return nil, err
 	}
 	for _, version := range versions {
-		scope, err := l.scopeInVersion(ctx, gvk.GroupKind().WithVersion(version))
-		if err != nil || scope != KindUnknown {
-			return scope, err
+		served, err := l.servedInVersion(ctx, gvk.GroupKind().WithVersion(version))
+		if err != nil || len(served) > 0 {
+			return served, err
 		}
 	}
-	return KindUnknown, nil
+	return nil, nil
 }
 
-func (l *kindScopeLookup) scopeInVersion(ctx context.Context, gvk schema.GroupVersionKind) (KindScope, error) {
+func (l *kindScopeLookup) servedInVersion(ctx context.Context, gvk schema.GroupVersionKind) ([]metav1.APIResource, error) {
 	gv := gvk.GroupVersion().String()
 	if err := l.failed[gv]; err != nil {
-		return KindUnknown, err
+		return nil, err
 	}
 	resources, ok := l.resources[gv]
 	if !ok {
@@ -109,25 +149,20 @@ func (l *kindScopeLookup) scopeInVersion(ctx context.Context, gvk schema.GroupVe
 		list, err := l.discovery.ServerResourcesForGroupVersionWithContext(ctx, gv)
 		if err != nil && !apierrors.IsNotFound(err) {
 			l.failed[gv] = fmt.Errorf("discover the resources of %s: %w", gv, err)
-			return KindUnknown, l.failed[gv]
+			return nil, l.failed[gv]
 		}
 		if list != nil {
 			resources = list.APIResources
 		}
 		l.resources[gv] = resources
 	}
-	scope := KindUnknown
+	var served []metav1.APIResource
 	for i := range resources {
-		res := &resources[i]
-		if res.Kind != gvk.Kind || strings.Contains(res.Name, "/") {
-			continue
+		if resources[i].Kind == gvk.Kind && !strings.Contains(resources[i].Name, "/") {
+			served = append(served, resources[i])
 		}
-		if !res.Namespaced {
-			return KindClusterScoped, nil
-		}
-		scope = KindNamespaced
 	}
-	return scope, nil
+	return served, nil
 }
 
 func (l *kindScopeLookup) groupVersions(ctx context.Context, group string) ([]string, error) {

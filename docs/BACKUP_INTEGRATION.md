@@ -121,6 +121,13 @@ namespace `admin` role and of the `Admin` and higher access levels; in Deckhouse
 namespace use roles do not include them. If such roles are used instead of the backup agent ClusterRole, bind the
 missing roles from the table separately.
 
+The namespace `manager` role and the `Editor` access level can also read a Snapshot for restoration, but only if the
+subject can read every object in the response directly, see
+[Reading a snapshot for restoration](#reading-a-snapshot-for-restoration). To grant only this right, bind the
+`d8:namespace-capability:state-snapshotter:restore_readable_objects` ClusterRole (in Deckhouse Platform 1.76.9 through
+1.77, `d8:use:capability:module:state-snapshotter:restore_readable_objects`). It does not cover the VolumeSnapshot
+endpoints, but the response for a Snapshot includes its volume nodes.
+
 After an upgrade to Deckhouse Platform 1.78, bindings to the former ClusterRole
 `d8:use:capability:module:state-snapshotter:backup_agent` keep working as a deprecated alias. Use
 `d8:state-snapshotter:backup-agent` for new bindings. The `roleRef` field of a RoleBinding cannot be changed, so to
@@ -936,7 +943,7 @@ whose `items` contain a Kubernetes object of a cluster-scoped kind, with `apiVer
 object is left out with a warning. In a typed list, such as ClusterRoleBindingList, the items may omit `apiVersion` and
 `kind`: they are taken from the list. References to objects and other data in `items` do not affect the result.
 
-The response is a plain JSON array of objects, not a `List` object or a YAML stream. The client must process the
+By default, the response is a plain JSON array of objects, not a `List` object or a YAML stream. The client must process the
 array elements and apply them itself instead of passing the whole response body directly to `apply -f -`.
 
 The module only provides the prepared objects. Applying them is up to the client, see
@@ -948,12 +955,108 @@ For the permissions needed by `d8 snapshot restore`, see
 [Required permissions](user_guide.html#required-permissions).
 
 {{< alert level="warning" >}}
-The endpoint response contains the whole snapshot subtree, including the nodes of other Deckhouse Platform modules.
-Rights are checked once, when the endpoint is called, and the subtree content is not filtered by the caller's rights. So
-the `restore_snapshots` role, which is also part of the backup agent ClusterRole, grants the right to read all snapshot
-content in the namespace, including objects the ServiceAccount cannot read directly. Bind this role only in the
-namespaces whose content the external system needs access to.
+The right to download manifests gives access to all snapshot content in the namespace, including objects the
+ServiceAccount cannot read directly and the nodes of other Deckhouse Platform modules. The `download_snapshots` role and
+the backup agent ClusterRole grant it. Bind them only in the namespaces whose content the external system needs access to.
 {{< /alert >}}
+
+### Access to the objects in the response
+
+What the endpoint of a Snapshot returns depends on the rights of the caller:
+
+- A caller with `get` on `snapshots/manifests-download` for this Snapshot gets the whole response. It can download the
+  same objects anyway.
+- For any other caller, the module checks the `get` right on every object of the response, including the objects of the
+  child nodes, by kind, namespace and name. If at least one object cannot be read, the request fails with `403` and
+  returns no objects.
+
+The `403` message lists the kinds that cannot be read, without object names. The same kinds are listed in
+`details.causes` with `reason: UnreadableKind`:
+
+```json
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Failure",
+  "message": "the snapshot contains objects of kinds you cannot read: Role.rbac.authorization.k8s.io, ServiceAccount",
+  "reason": "Forbidden",
+  "details": {
+    "causes": [
+      { "reason": "UnreadableKind", "message": "Role.rbac.authorization.k8s.io" },
+      { "reason": "UnreadableKind", "message": "ServiceAccount" }
+    ]
+  },
+  "code": 403
+}
+```
+
+To get the response, obtain the right to read these kinds or the right to download the manifests of the snapshot. If a
+part of the objects is enough, request an [incomplete response](#incomplete-response).
+
+Specifics of the check:
+
+- An object of a kind that the cluster does not serve cannot be read. The request fails with `403`, not `409`.
+- If rights on a kind are granted only for individual names (`resourceNames`), the module checks up to 100 objects of
+  this kind. If the snapshot contains more, the kind is considered unreadable.
+- A request for a single object that the caller cannot read returns `404`, as if the object did not exist.
+- If the rights could not be checked, the request fails with `503`.
+
+### Incomplete response
+
+With the query parameter `unreadable` set to `omit`, the endpoint of a Snapshot leaves out the objects the caller cannot
+read instead of refusing the request:
+
+```shell
+d8 k get --raw "/apis/subresources.state-snapshotter.deckhouse.io/v1alpha1/namespaces/my-app/snapshots/my-namespace-snapshot/manifests-with-data-restoration?unreadable=omit" | jq .
+```
+
+The response is an object instead of an array:
+
+```json
+{
+  "kind": "RestoreManifests",
+  "complete": false,
+  "omitted": [
+    { "group": "rbac.authorization.k8s.io", "kind": "Role" },
+    { "group": "", "kind": "ServiceAccount" }
+  ],
+  "items": [
+    { "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "app-config", "namespace": "my-app" } }
+  ]
+}
+```
+
+- `complete`: `false` if at least one object is left out because of the caller's rights.
+- `omitted`: the kinds of the objects left out, without their names and number. For the core API group, `group` is empty.
+  A kind is listed even if only some of its objects are left out. The list is empty if `complete` is `true`.
+- `items`: the objects the caller can read, prepared for applying in the same way as in the array.
+
+The form is the same for every caller, including one that gets all objects. Any other value of the parameter returns
+`400`. Module versions without this parameter ignore it and return an array, so check the type of the response.
+
+Before applying an incomplete response, show the `omitted` list to the user and ask for confirmation:
+
+- The module does not look for links between objects: an object in `items` may refer to an object that is left out. For
+  example, a Pod does not start without its ServiceAccount, and a RoleBinding gives no rights without its Role. The names
+  in such references stay in the response, because the caller can read the referring object itself.
+- Without some kinds the application works, but differently. For example, without a NetworkPolicy it is not isolated.
+- If a PVC or an object of another module that owns a volume is left out, the data of this volume is not restored.
+- If an object left out already exists in the namespace, it stays as it is. A missing one can be restored later by a subject
+  that can read it.
+
+What an incomplete response covers:
+
+- `complete` and `omitted` describe the objects of the addressed node and of all its child nodes together, without saying
+  which node an object belongs to. If only one node is requested (`scope=node`), they say nothing about its child nodes.
+- Only missing rights make a response incomplete. If a node is not ready or the rights could not be checked, the whole
+  request fails with `409` or `503`.
+- An object of a kind that the cluster does not serve is left out, and its kind is listed in `omitted`. For a caller with
+  the right to download manifests, such an object is handled as without the parameter.
+- A request for a single object the caller cannot read still returns `404`.
+
+The endpoint of a VolumeSnapshot does not check the objects and does not support an incomplete response. Access to it is
+granted by the `restore_snapshots` role.
 
 ## Request and response bodies
 
@@ -1052,14 +1155,14 @@ documentation.
 | Code | When it is returned | What to do |
 |---|---|---|
 | `400` | A malformed upload request body, an object that a namespace snapshot cannot contain, or an invalid request parameter | Fix the body or the request parameters |
-| `403` | Insufficient rights, a wrong HTTP method or a mistake in the address. Also returned when a node references a SnapshotContent that does not reference the node back | Check the method, the address and the role bindings. If the cause is an inconsistent SnapshotContent reference, retrying will not help |
-| `404` | No object with the specified name exists in the namespace | Check the namespace and the object name |
+| `403` | Insufficient rights, a wrong HTTP method or a mistake in the address. Also returned when a node references a SnapshotContent that does not reference the node back, and when a snapshot read for restoration contains objects the caller cannot read | Check the method, the address and the role bindings. If `details.causes` lists kinds with `reason: UnreadableKind`, see [Access to the objects in the response](#access-to-the-objects-in-the-response). If the cause is an inconsistent SnapshotContent reference, retrying will not help |
+| `404` | No object with the specified name exists in the namespace. Also returned when a single object requested for restoration cannot be read by the caller | Check the namespace, the object name and the rights to read the object |
 | `405` | A wrong HTTP method from a caller that has rights for both methods. Reads use `GET`, uploads use `POST` | Fix the method |
 | `409` | The node is not ready for the operation yet, or there is a state conflict. Possible causes: the SnapshotContent is not bound yet, the object is not in `Import` mode, the node's stored manifests are not readable yet, one object appears twice in the node's manifests, other manifests are already uploaded for the node, an imported node contains a kind that the cluster does not serve. Before the SnapshotContent is bound, an upload returns `reason: ImportContentNotBound` and a read returns `reason: Conflict` | For temporary unavailability, retry with a delay within a bounded period, then fail. If the object is not in `Import`, create a new object in that mode. Duplicate objects or incorrect stored manifests require a new import with corrected content: stored manifests cannot be replaced. A retry with the same manifests succeeds |
 | `413` | The upload request body exceeds 64 MiB, or the manifest of one object is too large to be stored | JSON whitespace can be removed from a large body without changing the content. If the body still exceeds the limit, or the error names an object, fail the operation. Do not remove manifests or split one node's upload across requests |
 | `500` | An internal error of the module while serving the request, with `reason: InternalError` | Retry the request with a delay. If the error repeats, check the logs of the `state-snapshotter` controller |
 | `502` | Only for VolumeSnapshot nodes and nodes of other modules: the module serving the node got no response from the `state-snapshotter` aggregated API | Retry the request with a delay |
-| `503` | The aggregated API is temporarily not serving requests: the module is starting, restarting, or has not loaded its snapshot registry yet. Also returned when the module could not find out whether the kind of an object in an imported node is namespaced | Retry the request with a delay |
+| `503` | The aggregated API is temporarily not serving requests: the module is starting, restarting, or has not loaded its snapshot registry yet. Also returned when the module could not find out whether the kind of an object in an imported node is namespaced, or could not check the rights of the caller | Retry the request with a delay |
 
 A mistake in the address or the HTTP method usually returns `403`, not `404` or `405`. Rights are granted on specific
 subresources in specific API groups and are checked by URL before the request is routed. The HTTP method is checked as

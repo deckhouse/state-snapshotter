@@ -126,7 +126,7 @@ func newAggregatedServer(completed genericapiserver.CompletedConfig, name string
 	// genericapiserver owns its own endpoints: /healthz, /readyz, /livez, /version, /apis discovery and
 	// the OpenAPI documents installed just above. Our routes are not registered as typed API groups, so
 	// everything else — the group discovery and the subresources — falls through to this delegate.
-	server.Handler.NonGoRestfulMux.NotFoundHandler(delegate)
+	server.Handler.NonGoRestfulMux.NotFoundHandler(WithAuthorizer(delegate, completed.Authorization.Authorizer))
 
 	return server, nil
 }

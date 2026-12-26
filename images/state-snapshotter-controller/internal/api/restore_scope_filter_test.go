@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -64,10 +65,12 @@ func newCoreSnapshotServer(t *testing.T, cl client.Client) *httptest.Server {
 	agg := usecase.NewAggregatedNamespaceManifests(cl, arch, nil)
 	rs := restore.NewService(cl, arch, nil, nil, allNamespaced, log)
 	importUpload := usecase.NewImportUploadService(cl, allNamespaced)
-	rh := NewRestoreHandler(cl, rs, log, agg, importUpload)
+	rh := NewRestoreHandler(cl, rs, log, agg, importUpload, nil)
 	mux := http.NewServeMux()
 	rh.SetupRoutes(mux)
-	return httptest.NewServer(mux)
+	// The caller may download manifests, so the objects are not checked: that is what
+	// restore_object_access_test.go tests.
+	return httptest.NewServer(asCaller(mux, &user.DefaultInfo{Name: "admin"}, &grants{allowed: []string{downloadOfSnap}}))
 }
 
 // seedCoreRootReadySnapshot creates a Ready root Snapshot "snap"/ns1 with a bound Ready SnapshotContent
@@ -141,6 +144,10 @@ func TestCoreHandler_ScopeNodeAndFilter(t *testing.T) {
 	// 400: unknown scope.
 	if got := getStatus(srv.URL + coreRestoreBase + "?scope=bogus"); got != http.StatusBadRequest {
 		t.Fatalf("unknown scope = %d, want 400", got)
+	}
+	// 400: unknown unreadable.
+	if got := getStatus(srv.URL + coreRestoreBase + "?unreadable=skip"); got != http.StatusBadRequest {
+		t.Fatalf("unknown unreadable = %d, want 400", got)
 	}
 	// 404: filter miss under scope=node.
 	if got := getStatus(srv.URL + coreRestoreBase + "?scope=node&kind=ConfigMap&name=missing"); got != http.StatusNotFound {

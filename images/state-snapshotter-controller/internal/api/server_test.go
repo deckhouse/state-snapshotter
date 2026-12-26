@@ -49,13 +49,13 @@ var _ = Describe("NewServer", func() {
 	})
 
 	It("builds a server whose handler is wired", func() {
-		server := NewServer(":8443", fakeClient, fakeClient, log, nil, nil, nil, allNamespaced, "", "")
+		server := NewServer(":8443", fakeClient, fakeClient, log, nil, nil, nil, allNamespaced, nil, "", "")
 		Expect(server).NotTo(BeNil())
 		Expect(server.handler).NotTo(BeNil())
 	})
 
 	It("serves the aggregated API group discovery through the delegate handler", func() {
-		server := NewServer(":8443", fakeClient, fakeClient, log, nil, nil, nil, allNamespaced, "", "")
+		server := NewServer(":8443", fakeClient, fakeClient, log, nil, nil, nil, allNamespaced, nil, "", "")
 		req := httptest.NewRequest(http.MethodGet, "/apis/subresources.state-snapshotter.deckhouse.io", nil)
 		w := httptest.NewRecorder()
 

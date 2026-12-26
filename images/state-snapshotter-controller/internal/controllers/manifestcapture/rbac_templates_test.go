@@ -594,6 +594,16 @@ func TestUserCapabilityRolesGrantExactRulesAndLabels(t *testing.T) {
 				"snapshot.storage.k8s.io/volumesnapshots": {"create"},
 			},
 		},
+		"restore_readable_objects": {
+			// The level that creates snapshots. It must never include manifests-download, which turns the
+			// check of the objects off, nor a volume node while its server does not check them.
+			namespaceAs:  "manager",
+			kubernetesAs: "",
+			backupAgent:  false,
+			grants: map[string][]string{
+				"subresources.state-snapshotter.deckhouse.io/snapshots/manifests-with-data-restoration": {"get"},
+			},
+		},
 		"restore_snapshots": {
 			// Namespace admin in the new model, off the cluster-level axis in the legacy one: this
 			// capability reads a whole subtree already rewritten for a target namespace, which is not
@@ -1317,6 +1327,7 @@ func TestUserAuthzRolesGrantExactRules(t *testing.T) {
 		}},
 		"d8:user-authz:state-snapshotter:editor": {"Editor", []string{
 			"state-snapshotter.deckhouse.io/snapshots: create,delete",
+			"subresources.state-snapshotter.deckhouse.io/snapshots/manifests-with-data-restoration: get",
 		}},
 		"d8:user-authz:state-snapshotter:admin": {"Admin", []string{
 			"subresources.snapshot.storage.k8s.io/volumesnapshots/manifests-and-children-refs-upload: create",
@@ -1324,7 +1335,6 @@ func TestUserAuthzRolesGrantExactRules(t *testing.T) {
 			"subresources.snapshot.storage.k8s.io/volumesnapshots/manifests-with-data-restoration: get",
 			"subresources.state-snapshotter.deckhouse.io/snapshots/manifests-and-children-refs-upload: create",
 			"subresources.state-snapshotter.deckhouse.io/snapshots/manifests-download: get",
-			"subresources.state-snapshotter.deckhouse.io/snapshots/manifests-with-data-restoration: get",
 			"subresources.storage-foundation.deckhouse.io/volumesnapshots/manifests-and-children-refs-upload: create",
 			"subresources.storage-foundation.deckhouse.io/volumesnapshots/manifests-download: get",
 			"subresources.storage-foundation.deckhouse.io/volumesnapshots/manifests-with-data-restoration: get",

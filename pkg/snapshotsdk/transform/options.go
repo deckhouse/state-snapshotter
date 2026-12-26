@@ -51,4 +51,8 @@ type Options struct {
 	FilterKind       string
 	FilterName       string
 	FilterAPIVersion string
+
+	// OmitUnreadable asks to leave out the objects the caller cannot read and to say so in the answer,
+	// instead of refusing the whole request (?unreadable=omit).
+	OmitUnreadable bool
 }

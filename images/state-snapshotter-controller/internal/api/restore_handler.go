@@ -18,6 +18,7 @@ package api //nolint:revive // package name matches internal/api directory
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,8 +27,10 @@ import (
 	"strings"
 	"time"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -43,6 +46,9 @@ import (
 // above realistic per-node sizes.
 const maxManifestsUploadBytes = 64 << 20 // 64 MiB
 
+// subresourcesGroupVersion is the aggregated group this server answers for.
+var subresourcesGroupVersion = schema.GroupVersion{Group: "subresources.state-snapshotter.deckhouse.io", Version: "v1alpha1"}
+
 // storageSnapshotGVK returns the GVK of the core Snapshot kind (state-snapshotter.deckhouse.io/v1alpha1).
 func storageSnapshotGVK() schema.GroupVersionKind {
 	return storagev1alpha1.SchemeGroupVersion.WithKind("Snapshot")
@@ -54,15 +60,19 @@ type RestoreHandler struct {
 	logger       logger.Logger
 	nsAggregated *usecase.AggregatedNamespaceManifests
 	importUpload *usecase.ImportUploadService
+	// kindResources names the resource of a kind for the access checks. Without it a caller who needs them
+	// is answered 503.
+	kindResources usecase.KindResources
 }
 
-func NewRestoreHandler(client client.Client, service *restore.Service, logger logger.Logger, nsAggregated *usecase.AggregatedNamespaceManifests, importUpload *usecase.ImportUploadService) *RestoreHandler {
+func NewRestoreHandler(client client.Client, service *restore.Service, logger logger.Logger, nsAggregated *usecase.AggregatedNamespaceManifests, importUpload *usecase.ImportUploadService, kindResources usecase.KindResources) *RestoreHandler {
 	return &RestoreHandler{
-		client:       client,
-		service:      service,
-		logger:       logger,
-		nsAggregated: nsAggregated,
-		importUpload: importUpload,
+		client:        client,
+		service:       service,
+		logger:        logger,
+		nsAggregated:  nsAggregated,
+		importUpload:  importUpload,
+		kindResources: kindResources,
 	}
 }
 
@@ -224,7 +234,7 @@ func (h *RestoreHandler) HandleGetSnapshotManifestsWithDataRestoration(w http.Re
 	opts.SnapshotName = snapshotName
 	opts.SnapshotNamespace = namespace
 
-	data, err := h.service.BuildManifestsWithDataRestoration(r.Context(), opts)
+	data, err := h.buildRestoration(r.Context(), opts)
 	if err != nil {
 		restoreapi.WriteError(w, err)
 		return
@@ -232,6 +242,44 @@ func (h *RestoreHandler) HandleGetSnapshotManifestsWithDataRestoration(w http.Re
 
 	h.writeJSONResponse(w, r, data)
 	h.logger.Info("Returned manifests-with-data-restoration", "snapshot", snapshotName, "namespace", namespace, "scope", opts.Scope, "filterKind", opts.FilterKind, "filterName", opts.FilterName, "duration", time.Since(start))
+}
+
+// buildRestoration returns the whole output to a caller who may download the manifests of this very snapshot,
+// since such a caller can read everything in it already. For anyone else every object is checked.
+func (h *RestoreHandler) buildRestoration(ctx context.Context, opts restore.Options) ([]byte, error) {
+	review, err := callerAccess(ctx)
+	if errors.Is(err, errNoCaller) {
+		return nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: subresourcesGroupVersion.Group, Resource: "snapshots/manifests-with-data-restoration"},
+			opts.SnapshotName, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", restore.ErrUnavailable, err)
+	}
+
+	mayDownload, err := review(ctx, authorizationv1.ResourceAttributes{
+		Verb:        "get",
+		Group:       subresourcesGroupVersion.Group,
+		Version:     subresourcesGroupVersion.Version,
+		Resource:    "snapshots",
+		Subresource: "manifests-download",
+		Namespace:   opts.SnapshotNamespace,
+		Name:        opts.SnapshotName,
+	})
+	if err != nil {
+		h.logger.Error("Failed to check the rights of the caller", logger.Err(err), "snapshot", opts.SnapshotName, "namespace", opts.SnapshotNamespace)
+		return nil, fmt.Errorf("%w: the rights of the caller could not be checked, retry later", restore.ErrUnavailable)
+	}
+	if mayDownload {
+		return h.service.BuildManifestsWithDataRestoration(ctx, opts)
+	}
+
+	return h.service.BuildReadableManifests(ctx, opts, func(ctx context.Context, objects []unstructured.Unstructured) (restoreapi.ReadableObjects, error) {
+		if h.kindResources == nil {
+			return restoreapi.SplitReadable(ctx, objects, review, nil)
+		}
+		return restoreapi.SplitReadable(ctx, objects, review, h.kindResources())
+	})
 }
 
 // HandleCoreSnapshotManifestsDownload returns the own-node (single-node) manifests of a core Snapshot

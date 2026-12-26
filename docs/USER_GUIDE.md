@@ -168,12 +168,13 @@ Starting with Deckhouse Platform 1.78, namespace roles provide the following per
 | Role | Snapshot operations |
 |---|---|
 | `viewer` | View snapshots and their status |
-| `manager` | Create and delete snapshots and transfer volume data |
-| `admin` | Download snapshot manifests, upload and restore snapshots. Required for full snapshot download and upload with `d8` |
+| `manager` | Create and delete snapshots, transfer volume data, restore snapshots in which the subject can read every object |
+| `admin` | Download snapshot manifests, upload snapshots and restore any snapshots. Required for full snapshot download and upload with `d8` |
 
 In the current role model (`ClusterAuthorizationRule` and `AuthorizationRule`), the access levels give the matching
 permissions in every Deckhouse Platform version: `User` views snapshots and their status, `Editor` also creates and
-deletes snapshots, and `Admin` also downloads snapshot manifests and uploads and restores snapshots.
+deletes snapshots and restores those in which it can read every object, and `Admin` also downloads snapshot manifests,
+uploads snapshots and restores any snapshots.
 
 The cluster-scoped objects of a snapshot tree are not part of these permissions. A SnapshotContent can be read with the
 `ClusterEditor` access level and higher, and a ManifestCheckpoint with the `SuperAdmin` access level only (in the new
@@ -194,6 +195,12 @@ Downloading the manifests of a snapshot returns every object captured in the nam
 cannot read directly, for example custom resources of other operators. Grant it only to subjects that may read all
 objects of the namespace.
 
+Without the right to download manifests, restoring opens no new access: if the snapshot contains objects the subject
+cannot read, the request fails with `403` and lists their kinds. For example, a `manager` cannot restore a snapshot with
+ServiceAccounts or Roles, because the role does not give the right to read them. Such a snapshot can be restored by a
+subject with the `admin` role or the `Admin` access level. For details, see
+[Access to the objects in the response](backup_integration.html#access-to-the-objects-in-the-response).
+
 In Deckhouse Platform 1.76.9 through 1.77, the namespace use roles of the new role model include viewing, creating and
 deleting snapshots only. To download, upload or restore snapshots there, bind the
 `d8:use:capability:module:state-snapshotter:download_snapshots`, `d8:use:capability:module:state-snapshotter:upload_snapshots`
@@ -209,6 +216,7 @@ it, and so do the namespace `manager` and `admin` roles (in Deckhouse Platform 1
 
 The `d8 snapshot restore` command needs the following permissions:
 
+- To read the snapshot: the right to restore it, and `get` on every object in it or the right to download its manifests.
 - To apply application objects: `patch` on existing objects and `create` on objects to be created of the corresponding
   kinds. The command creates objects other than PVCs through Server-Side Apply and creates missing PVCs separately. The
   `update` permission alone is insufficient.
