@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 )
 
@@ -35,7 +36,74 @@ const (
 	// before it. One object with the longest possible name always fits.
 	maxNamedObjects = 3
 	maxMessageBytes = 900
+
+	// At the default level gzip compresses blocks of blockBytes and keeps the last one until it is full or the end.
+	// A block takes at most its own size, and blockOverhead covers the headers and what the writer has not passed on.
+	blockBytes    = 65535
+	blockOverhead = 1024
 )
+
+// Join returns the JSON array of the manifests, the same bytes as json.Marshal returns for them.
+func Join(manifests []json.RawMessage) []byte {
+	size := 2 + len(manifests)
+	for _, manifest := range manifests {
+		size += len(manifest)
+	}
+	joined := append(make([]byte, 0, size), '[')
+	for i, manifest := range manifests {
+		if i > 0 {
+			joined = append(joined, ',')
+		}
+		joined = append(joined, manifest...)
+	}
+	return append(joined, ']')
+}
+
+// Fill returns how many of the first manifests go into one chunk with a payload of at most limit bytes: all before the
+// first one that does not fit. A manifest that does not fit even alone gets a chunk of its own, so the result is 1.
+//
+// Compressing the chunk again after every manifest takes quadratic time. Here all manifests go through one stream, and
+// the chunk is compressed separately only when the stream does not prove that it fits. Bisection could miss the first
+// manifest that does not fit: a payload can get smaller when a manifest is added.
+func Fill(manifests []json.RawMessage, limit int) (int, error) {
+	var written countingWriter
+	stream := gzip.NewWriter(&written)
+	size := 0
+	separator := []byte("[")
+	for i, manifest := range manifests {
+		for _, part := range [][]byte{separator, manifest} {
+			if _, err := stream.Write(part); err != nil {
+				return 0, fmt.Errorf("gzip write: %w", err)
+			}
+			size += len(part)
+		}
+		separator = []byte(",")
+		// The closing bracket is not in the stream yet.
+		if largestPayload(int(written), size)+1 <= limit {
+			continue
+		}
+		payload, err := Compress(Join(manifests[:i+1]))
+		if err != nil {
+			return 0, err
+		}
+		if len(payload) > limit {
+			return max(i, 1), nil
+		}
+	}
+	return len(manifests), nil
+}
+
+// largestPayload limits the payload of size bytes of manifests after the stream of them has passed on written bytes.
+func largestPayload(written, size int) int {
+	return written + (size-1)%blockBytes + 1 + blockOverhead
+}
+
+type countingWriter int
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	*w += countingWriter(len(p))
+	return len(p), nil
+}
 
 // Compress returns the gzip payload of a chunk. Objects are grouped into chunks by its size.
 func Compress(manifests []byte) ([]byte, error) {

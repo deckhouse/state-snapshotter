@@ -17,6 +17,8 @@ limitations under the License.
 package manifestcapture
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -934,99 +936,70 @@ func (r *ManifestCheckpointController) sortObjects(objects []unstructured.Unstru
 	})
 }
 
+// createChunks stores the objects in chunks. It continues an interrupted capture: the chunks that are already stored
+// keep their boundaries, which another version or another limit may have set, and must hold the same objects.
 func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpointName string, checkpointUID string, objects []unstructured.Unstructured) ([]storagev1alpha1.ChunkInfo, error) {
 	// Snapshot the size limit once under the config lock (see configMu): a concurrent reconcile may be
 	// rewriting Config via loadConfigFromConfigMap while this chunking runs.
 	// A larger configured limit would build chunks the API server refuses.
-	maxChunkSize := min(r.configMaxChunkSizeBytes(), manifestchunk.MaxPayloadBytes)
+	maxChunkSize := int(min(r.configMaxChunkSizeBytes(), manifestchunk.MaxPayloadBytes))
 	r.Logger.Info("createChunks: Starting",
 		"checkpoint", checkpointName,
 		"objects", len(objects),
 		"maxChunkSizeBytes", maxChunkSize)
 
-	createEmptyChunk := func() ([]storagev1alpha1.ChunkInfo, error) {
-		emptyJSON := []byte("[]")
-		// Get gzip bytes first for size calculation
-		gzipBytes, err := manifestchunk.Compress(emptyJSON)
-		if err != nil {
-			return nil, terminalCapturef("failed to compress empty chunk: %w", err)
-		}
-		// Encode to base64 for storage
-		compressed := base64.StdEncoding.EncodeToString(gzipBytes)
-
-		chunkName := names.ChunkName(types.UID(checkpointUID), 0)
-
-		chunk := &storagev1alpha1.ManifestCheckpointContentChunk{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
-				Kind:       "ManifestCheckpointContentChunk",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: chunkName,
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
-						Kind:       "ManifestCheckpoint",
-						Name:       checkpointName,
-						UID:        types.UID(checkpointUID),
-						// Setting Controller=true to enable GC: when checkpoint is deleted, chunks should be deleted
-						// Both ManifestCheckpoint and Chunk are cluster-scoped, so ownerRef is valid
-						Controller: func() *bool { b := true; return &b }(),
-					},
-				},
-			},
-			Spec: storagev1alpha1.ManifestCheckpointContentChunkSpec{
-				CheckpointName: checkpointName,
-				Index:          0,
-				Data:           compressed,
-				ObjectsCount:   0,
-				Checksum:       r.calculateChunkChecksum(compressed),
-			},
-		}
-
-		if err := r.Create(ctx, chunk); err != nil && !errors.IsAlreadyExists(err) {
-			// Transient apiserver/network errors are requeued (plain error); only genuine shape/size
-			// rejections are terminal so a momentary hiccup does not wedge the snapshot.
-			if chunkCreateErrorIsTerminal(err) {
-				return nil, terminalCapturef("failed to create empty chunk: %w", err)
+	manifests, err := r.marshalObjects(objects)
+	if err != nil {
+		return nil, err
+	}
+	chunkInfos, stored, err := r.storedChunks(ctx, checkpointName, checkpointUID, manifests)
+	if err != nil {
+		if isTerminalCaptureError(err) {
+			// The object that cannot be stored is the reason the user can act on.
+			var tooLarge *manifestchunk.TooLargeError
+			if _, groupErr := r.groupManifests(objects, manifests, maxChunkSize); stderrors.As(groupErr, &tooLarge) {
+				return nil, groupErr
 			}
-			return nil, fmt.Errorf("failed to create empty chunk: %w", err)
 		}
-
-		// Calculate checksum for ChunkInfo (same as in chunk resource)
-		checksum := r.calculateChunkChecksum(compressed)
-
-		return []storagev1alpha1.ChunkInfo{
-			{
-				Name:         chunkName,
-				Index:        0,
-				ObjectsCount: 0,
-				SizeBytes:    int64(len(gzipBytes)), // Use gzip bytes size, not base64 string size
-				Checksum:     checksum,
-			},
-		}, nil
+		return nil, err
+	}
+	if len(chunkInfos) > 0 {
+		r.Logger.Info("createChunks: Continuing after the stored chunks",
+			"checkpoint", checkpointName,
+			"chunks", len(chunkInfos),
+			"objects", stored)
 	}
 
-	// Handle empty objects
-	if len(objects) == 0 {
-		r.Logger.Info("createChunks: No objects to chunk, creating empty chunk")
-		return createEmptyChunk()
+	counts, err := r.groupManifests(objects[stored:], manifests[stored:], maxChunkSize)
+	if err != nil {
+		return nil, err
 	}
+	if len(objects) == 0 && len(chunkInfos) == 0 {
+		counts = []int{0}
+	}
+	r.Logger.Info("createChunks: Split complete",
+		"totalChunks", len(chunkInfos)+len(counts),
+		"totalObjects", len(objects))
 
-	// Convert objects to JSON array format
-	// Normalize objects to ensure they are pure map[string]interface{} without yaml.MapSlice
-	// This prevents Key/Value serialization when reading chunks later
-	jsonObjects := make([]interface{}, 0, len(objects))
+	for _, count := range counts {
+		info, err := r.createChunk(ctx, checkpointName, checkpointUID, len(chunkInfos), manifests[stored:stored+count])
+		if err != nil {
+			return nil, err
+		}
+		chunkInfos = append(chunkInfos, info)
+		stored += count
+	}
+	return chunkInfos, nil
+}
+
+// marshalObjects returns the manifests as they are stored. Objects are stored raw (no field cleaning, no secret
+// stripping): selection happens upstream (Stage A / MCR creator), sanitization is a restore read-path concern.
+func (r *ManifestCheckpointController) marshalObjects(objects []unstructured.Unstructured) ([]json.RawMessage, error) {
+	manifests := make([]json.RawMessage, 0, len(objects))
 	for _, obj := range objects {
-		// Verbatim: objects are stored raw (no field cleaning, no secret stripping). Selection already
-		// happened upstream (Stage A / MCR creator). Sanitization is a restore read-path concern.
-
-		// Normalize object to ensure clean JSON serialization
+		// Normalize objects to ensure they are pure map[string]interface{} without yaml.MapSlice
+		// This prevents Key/Value serialization when reading chunks later
 		normalized := r.normalizeObjectForJSON(obj.Object)
-
-		// FIX: Ensure apiVersion and kind are present in normalized object
-		// normalizeObjectForJSON works on obj.Object (map), which doesn't include TypeMeta
-		// We need to explicitly add apiVersion and kind to the normalized map
 		if normalizedMap, ok := normalized.(map[string]interface{}); ok {
 			normalizedMap["apiVersion"] = obj.GetAPIVersion()
 			normalizedMap["kind"] = obj.GetKind()
@@ -1036,227 +1009,195 @@ func (r *ManifestCheckpointController) createChunks(ctx context.Context, checkpo
 			// obj.Object, so the source object is never mutated.
 			stripTransientCaptureFinalizers(normalizedMap)
 		}
+		manifest, err := json.Marshal(normalized)
+		if err != nil {
+			return nil, terminalCapturef("failed to marshal %s %s: %w", obj.GetKind(), obj.GetName(), err)
+		}
+		manifests = append(manifests, manifest)
+	}
+	return manifests, nil
+}
 
-		jsonObjects = append(jsonObjects, normalized)
-	}
-	if len(jsonObjects) == 0 {
-		r.Logger.Info("createChunks: No objects to chunk, creating empty chunk")
-		return createEmptyChunk()
-	}
-
-	// Split objects into chunks based on COMPRESSED size
-	// We need to estimate compressed size, so we'll use a conservative approach
-	//
-	// NOTE: Format implementation (it is NOT "one gzip stream split into chunks"):
-	// Each chunk contains its own gzipped JSON array of objects, not a split of one global gzip.
-	// This allows precise control over final compressed+base64 size per chunk.
-	// Compression ratio may be slightly worse than a single global gzip, but is more practical.
-	type chunkData struct {
-		objects []interface{}
-	}
-	chunks := make([]chunkData, 0)
-	currentChunk := chunkData{objects: make([]interface{}, 0)}
+// groupManifests returns how many manifests go into each next chunk. Every chunk is a separate gzip stream with a JSON
+// array, so an object is never split. It fails with a TooLargeError that names all objects no chunk can hold.
+func (r *ManifestCheckpointController) groupManifests(objects []unstructured.Unstructured, manifests []json.RawMessage, maxChunkSize int) ([]int, error) {
+	var counts []int
 	var tooLarge []manifestchunk.TooLargeObject
-
-	for i, obj := range jsonObjects {
-		// Check if adding this object would exceed the limit
-		// We estimate compressed size by checking the current chunk + new object
-		testChunk := make([]interface{}, len(currentChunk.objects))
-		copy(testChunk, currentChunk.objects)
-		testChunk = append(testChunk, obj)
-
-		testJSON, err := json.Marshal(testChunk)
+	for from := 0; from < len(manifests); {
+		count, err := manifestchunk.Fill(manifests[from:], maxChunkSize)
 		if err != nil {
-			return nil, terminalCapturef("failed to marshal test chunk: %w", err)
+			return nil, terminalCapturef("failed to compress a chunk: %w", err)
 		}
-
-		// Compress to check actual size (compare gzip bytes, not base64 string)
-		gzipBytes, err := manifestchunk.Compress(testJSON)
-		if err != nil {
-			return nil, terminalCapturef("failed to compress test chunk: %w", err)
-		}
-
-		// If compressed size exceeds limit, finalize current chunk first
-		// Compare gzip bytes size (not base64 string) to match etcd/apiserver object size limits
-		if len(gzipBytes) > int(maxChunkSize) {
-			// If current chunk is not empty, save it
-			if len(currentChunk.objects) > 0 {
-				chunks = append(chunks, currentChunk)
-				currentChunk = chunkData{objects: make([]interface{}, 0)}
+		if count == 1 {
+			payload, err := manifestchunk.CompressToFit(manifestchunk.Join(manifests[from : from+1]))
+			if err != nil {
+				return nil, terminalCapturef("failed to compress a chunk: %w", err)
 			}
-
-			// Now check if single object exceeds limit
-			singleObjJSON, _ := json.Marshal([]interface{}{obj})
-			singleGzipBytes, err := manifestchunk.Compress(singleObjJSON)
-			if err == nil && len(singleGzipBytes) > manifestchunk.MaxPayloadBytes {
-				if singleGzipBytes, err = manifestchunk.CompressToFit(singleObjJSON); err == nil && len(singleGzipBytes) <= manifestchunk.MaxPayloadBytes {
-					chunks = append(chunks, chunkData{objects: []interface{}{obj}})
-					continue
-				}
+			if len(payload) > manifestchunk.MaxPayloadBytes {
 				tooLarge = append(tooLarge, manifestchunk.TooLargeObject{
-					Kind:         objects[i].GetKind(),
-					Namespace:    objects[i].GetNamespace(),
-					Name:         objects[i].GetName(),
-					PayloadBytes: len(singleGzipBytes),
+					Kind:         objects[from].GetKind(),
+					Namespace:    objects[from].GetNamespace(),
+					Name:         objects[from].GetName(),
+					PayloadBytes: len(payload),
 				})
-				continue
-			}
-			if err == nil && len(singleGzipBytes) > int(maxChunkSize) {
+			} else if len(payload) > maxChunkSize {
 				r.Logger.Warn("Object exceeds MaxChunkSizeBytes - storing it in a chunk of its own",
-					"compressedSizeBytes", len(singleGzipBytes),
+					"compressedSizeBytes", len(payload),
 					"maxSizeBytes", maxChunkSize)
-				chunks = append(chunks, chunkData{objects: []interface{}{obj}})
-				continue
 			}
 		}
-
-		// Add object to current chunk
-		currentChunk.objects = append(currentChunk.objects, obj)
+		counts = append(counts, count)
+		from += count
 	}
-
 	if len(tooLarge) > 0 {
 		return nil, &terminalCaptureError{err: &manifestchunk.TooLargeError{Objects: tooLarge}}
 	}
+	return counts, nil
+}
 
-	// Add last chunk if not empty
-	if len(currentChunk.objects) > 0 {
-		chunks = append(chunks, currentChunk)
+// storedChunks returns the chunks an interrupted capture has left and the number of manifests in them. Chunks are
+// written in order, so the first missing one ends the search. It fails for good if they do not hold the first of the
+// manifests: an object has changed since, and the checkpoint would mix two states of the namespace.
+//
+// The content is compared, not the checksum: another gzip version stores the same manifests with another one.
+//
+// The chunks are read past the cache: the controller may not list them, so the informer would never be ready.
+func (r *ManifestCheckpointController) storedChunks(ctx context.Context, checkpointName, checkpointUID string, manifests []json.RawMessage) ([]storagev1alpha1.ChunkInfo, int, error) {
+	var infos []storagev1alpha1.ChunkInfo
+	stored := 0
+	for {
+		index := len(infos)
+		name := names.ChunkName(types.UID(checkpointUID), index)
+		chunk := &storagev1alpha1.ManifestCheckpointContentChunk{}
+		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, chunk); err != nil {
+			if errors.IsNotFound(err) {
+				return infos, stored, nil
+			}
+			return nil, 0, fmt.Errorf("failed to get stored chunk %s: %w", name, err)
+		}
+		if chunk.Spec.CheckpointName != checkpointName || chunk.Spec.Index != index {
+			return nil, 0, terminalCapturef("chunk %s already exists but belongs to checkpoint %s with index %d", name, chunk.Spec.CheckpointName, chunk.Spec.Index)
+		}
+		held, size, err := decodeStoredChunk(chunk)
+		if err != nil {
+			return nil, 0, terminalCapturef("chunk %s of an interrupted capture is damaged: %w", name, err)
+		}
+		// Only a capture without objects has an empty chunk, and it is the only one.
+		end := stored + len(held)
+		if end > len(manifests) || (len(held) == 0 && (index > 0 || len(manifests) > 0)) ||
+			!slices.EqualFunc(held, manifests[stored:end], func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
+			return nil, 0, terminalCapturef("chunk %s of an interrupted capture holds other manifests: the objects have changed since%s", name, recreateHint)
+		}
+		infos = append(infos, storagev1alpha1.ChunkInfo{
+			Name:         name,
+			Index:        index,
+			ObjectsCount: len(held),
+			SizeBytes:    size,
+			Checksum:     chunk.Spec.Checksum,
+		})
+		stored = end
 	}
+}
 
-	r.Logger.Info("createChunks: Split complete",
-		"totalChunks", len(chunks),
-		"totalObjects", len(objects))
-
-	// Create chunk resources
-	chunkInfos := make([]storagev1alpha1.ChunkInfo, 0, len(chunks))
-	for i, chunk := range chunks {
-		// Chunk name keyed by the ManifestCheckpoint UID (unified scheme, see api/names). The
-		// name is recorded in status.chunks[].name and read back from there, so consumers never
-		// reverse-derive it.
-		chunkName := names.ChunkName(types.UID(checkpointUID), i)
-
-		// Marshal chunk objects to JSON array
-		chunkJSON, err := json.Marshal(chunk.objects)
+// decodeStoredChunk returns the manifests of the chunk, encoded as marshalObjects does it, and the size of its payload.
+// Errors do not quote the content, which may be secret.
+func decodeStoredChunk(chunk *storagev1alpha1.ManifestCheckpointContentChunk) ([]json.RawMessage, int64, error) {
+	payload, err := base64.StdEncoding.DecodeString(chunk.Spec.Data)
+	if err != nil {
+		return nil, 0, fmt.Errorf("decode Base64: %w", err)
+	}
+	if checksum := payloadChecksum(payload); checksum != chunk.Spec.Checksum {
+		return nil, 0, fmt.Errorf("checksum mismatch: expected %s, got %s", chunk.Spec.Checksum, checksum)
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(payload))
+	if err != nil {
+		return nil, 0, fmt.Errorf("decompress: %w", err)
+	}
+	var objects []interface{}
+	if err := json.NewDecoder(reader).Decode(&objects); err != nil {
+		return nil, 0, fmt.Errorf("decode the JSON array: %w", err)
+	}
+	if len(objects) != chunk.Spec.ObjectsCount {
+		return nil, 0, fmt.Errorf("%d objects, expected %d", len(objects), chunk.Spec.ObjectsCount)
+	}
+	manifests := make([]json.RawMessage, 0, len(objects))
+	for _, object := range objects {
+		manifest, err := json.Marshal(object)
 		if err != nil {
-			return nil, terminalCapturef("failed to marshal chunk %d: %w", i, err)
+			return nil, 0, fmt.Errorf("marshal an object: %w", err)
 		}
+		manifests = append(manifests, manifest)
+	}
+	return manifests, int64(len(payload)), nil
+}
 
-		// Compress and encode (each chunk has its own gzip, not a split of one global gzip)
-		// Get gzip bytes first for size calculation (SizeBytes should reflect etcd/apiserver object size)
-		gzipBytes, err := manifestchunk.CompressToFit(chunkJSON)
-		if err != nil {
-			return nil, terminalCapturef("failed to compress chunk %d: %w", i, err)
-		}
-		// Encode to base64 for storage
-		compressed := base64.StdEncoding.EncodeToString(gzipBytes)
-
-		objectsCount := len(chunk.objects)
-
-		// Calculate checksum once (used both in chunk resource and ChunkInfo)
-		checksum := r.calculateChunkChecksum(compressed)
-
-		// Create chunk resource
-		chunk := &storagev1alpha1.ManifestCheckpointContentChunk{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
-				Kind:       "ManifestCheckpointContentChunk",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: chunkName,
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
-						Kind:       "ManifestCheckpoint",
-						Name:       checkpointName,
-						UID:        types.UID(checkpointUID),
-						// Setting Controller=true to enable GC: when checkpoint is deleted, chunks should be deleted
-						// Both ManifestCheckpoint and Chunk are cluster-scoped, so ownerRef is valid
-						Controller: func() *bool { b := true; return &b }(),
-					},
+func (r *ManifestCheckpointController) createChunk(ctx context.Context, checkpointName, checkpointUID string, index int, manifests []json.RawMessage) (storagev1alpha1.ChunkInfo, error) {
+	// Chunk name keyed by the ManifestCheckpoint UID (unified scheme, see api/names). The
+	// name is recorded in status.chunks[].name and read back from there, so consumers never
+	// reverse-derive it.
+	name := names.ChunkName(types.UID(checkpointUID), index)
+	payload, err := manifestchunk.CompressToFit(manifestchunk.Join(manifests))
+	if err != nil {
+		return storagev1alpha1.ChunkInfo{}, terminalCapturef("failed to compress chunk %d: %w", index, err)
+	}
+	info := storagev1alpha1.ChunkInfo{
+		Name:         name,
+		Index:        index,
+		ObjectsCount: len(manifests),
+		SizeBytes:    int64(len(payload)), // Use gzip bytes size, not base64 string size
+		Checksum:     payloadChecksum(payload),
+	}
+	controllerTrue := true
+	chunk := &storagev1alpha1.ManifestCheckpointContentChunk{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
+			Kind:       "ManifestCheckpointContentChunk",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
+					Kind:       "ManifestCheckpoint",
+					Name:       checkpointName,
+					UID:        types.UID(checkpointUID),
+					// Setting Controller=true to enable GC: when checkpoint is deleted, chunks should be deleted
+					// Both ManifestCheckpoint and Chunk are cluster-scoped, so ownerRef is valid
+					Controller: &controllerTrue,
 				},
 			},
-			Spec: storagev1alpha1.ManifestCheckpointContentChunkSpec{
-				CheckpointName: checkpointName,
-				Index:          i,
-				Data:           compressed,
-				ObjectsCount:   objectsCount,
-				Checksum:       checksum,
-			},
-		}
-
-		// Create chunk (fail-fast semantics - consistent with MCR lifecycle)
-		r.Logger.Info("Creating chunk",
-			"chunk", chunkName,
-			"index", i,
-			"checkpoint", checkpointName,
-			"objects", objectsCount,
-			"sizeBytes", len(gzipBytes))
-		err = r.Create(ctx, chunk)
-		switch {
-		case err == nil:
-			r.Logger.Info("✅ Chunk created successfully",
-				"chunk", chunkName,
-				"index", i,
-				"objects", objectsCount,
-				"sizeBytes", len(gzipBytes))
-		case errors.IsAlreadyExists(err):
-			// Chunk already exists, get it to verify (idempotency check)
-			r.Logger.Info("Chunk already exists, verifying",
-				"chunk", chunkName,
-				"index", i,
-				"checkpoint", checkpointName)
-			if err := r.Get(ctx, client.ObjectKey{Name: chunkName}, chunk); err != nil {
-				r.Logger.Error("Failed to get existing chunk", logger.Err(err), slog.String("chunk", chunkName))
-				// Transient read error: requeue (plain error), do not wedge the snapshot.
-				return nil, fmt.Errorf("failed to get existing chunk %s: %w", chunkName, err)
-			}
-			// Verify it's the same chunk (same index, checkpoint, and checksum)
-			if chunk.Spec.CheckpointName == checkpointName && chunk.Spec.Index == i {
-				// Verify checksum matches to ensure data consistency (idempotency check)
-				if chunk.Spec.Checksum != checksum {
-					r.Logger.Error("Chunk exists but checksum mismatch (data inconsistency detected)", slog.Any("chunk", chunkName), slog.Any("expectedChecksum", checksum), slog.Any("actualChecksum", chunk.Spec.Checksum), slog.Any("checkpoint", checkpointName), slog.Any("index", i))
-					return nil, terminalCapturef("chunk %s already exists but checksum mismatch: expected %s, got %s", chunkName, checksum, chunk.Spec.Checksum)
-				}
-				r.Logger.Info("✅ Chunk already exists and matches (index, checkpoint, checksum)",
-					"chunk", chunkName,
-					"index", i,
-					"checkpoint", chunk.Spec.CheckpointName,
-					"checksum", checksum)
-			} else {
-				// If it's a different chunk, this is an error
-				r.Logger.Error("Chunk exists but belongs to different checkpoint", slog.Any("chunk", chunkName), slog.Any("expectedCheckpoint", checkpointName), slog.Any("actualCheckpoint", chunk.Spec.CheckpointName), slog.Any("expectedIndex", i), slog.Any("actualIndex", chunk.Spec.Index))
-				return nil, terminalCapturef("chunk %s already exists but belongs to different checkpoint", chunkName)
-			}
-		default:
-			r.Logger.Error("Failed to create chunk", logger.Err(err), slog.Any("chunk", chunkName), slog.Any("checkpoint", checkpointName), slog.Any("index", i), slog.Any("sizeBytes", len(gzipBytes)))
-			// Only validation/shape/size rejections are terminal; every other error (timeouts, 5xx,
-			// connection blips, Forbidden during rollout) is transient and requeued so a momentary
-			// apiserver hiccup does not wedge the whole snapshot. createChunks resumes idempotently
-			// (the AlreadyExists branch above verifies checksum on re-run).
-			if chunkCreateErrorIsTerminal(err) {
-				return nil, terminalCapturef("failed to create chunk %s: %w", chunkName, err)
-			}
-			return nil, fmt.Errorf("failed to create chunk %s: %w", chunkName, err)
-		}
-
-		// checksum already calculated above, reuse it
-		chunkInfos = append(chunkInfos, storagev1alpha1.ChunkInfo{
-			Name:         chunkName,
-			Index:        i,
-			ObjectsCount: objectsCount,
-			SizeBytes:    int64(len(gzipBytes)), // Use gzip bytes size, not base64 string size
-			Checksum:     checksum,              // Reuse checksum calculated above
-		})
-
-		r.Logger.Info("Created chunk",
-			"checkpoint", checkpointName,
-			"chunk", chunkName,
-			"index", i,
-			"objects", objectsCount,
-			"sizeBytes", len(gzipBytes))
+		},
+		Spec: storagev1alpha1.ManifestCheckpointContentChunkSpec{
+			CheckpointName: checkpointName,
+			Index:          index,
+			Data:           base64.StdEncoding.EncodeToString(payload),
+			ObjectsCount:   info.ObjectsCount,
+			Checksum:       info.Checksum,
+		},
 	}
+	if err := r.Create(ctx, chunk); err != nil {
+		// Only validation/shape/size rejections are terminal; every other error (timeouts, 5xx, connection
+		// blips, Forbidden during rollout) is transient and requeued so a momentary apiserver hiccup does not
+		// wedge the whole snapshot. A chunk that has appeared since storedChunks is one of them: the next
+		// attempt compares it with the objects.
+		if chunkCreateErrorIsTerminal(err) {
+			return storagev1alpha1.ChunkInfo{}, terminalCapturef("failed to create chunk %s: %w", name, err)
+		}
+		return storagev1alpha1.ChunkInfo{}, fmt.Errorf("failed to create chunk %s: %w", name, err)
+	}
+	r.Logger.Info("Created chunk",
+		"checkpoint", checkpointName,
+		"chunk", name,
+		"index", index,
+		"objects", info.ObjectsCount,
+		"sizeBytes", info.SizeBytes)
+	return info, nil
+}
 
-	return chunkInfos, nil
+// payloadChecksum is the checksum of a chunk: SHA256 of its gzip payload.
+func payloadChecksum(payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // normalizeObjectForJSON normalizes an object to ensure it's a pure map[string]interface{}
@@ -1282,18 +1223,6 @@ func (r *ManifestCheckpointController) normalizeObjectForJSON(obj interface{}) i
 	}
 
 	return normalized
-}
-
-// calculateChunkChecksum calculates SHA256 hash of the compressed chunk data
-func (r *ManifestCheckpointController) calculateChunkChecksum(compressedData string) string {
-	// Decode base64 to get raw compressed data
-	data, err := base64.StdEncoding.DecodeString(compressedData)
-	if err != nil {
-		// If decoding fails, hash the base64 string itself
-		data = []byte(compressedData)
-	}
-	hash := sha256.Sum256(data)
-	return hex.EncodeToString(hash[:])
 }
 
 // loadConfigFromConfigMap loads controller configuration from optional ConfigMap
