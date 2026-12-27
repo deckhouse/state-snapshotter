@@ -165,6 +165,18 @@ func chunkCreateErrorIsTerminal(err error) bool {
 	return errors.IsInvalid(err) || errors.IsBadRequest(err) || errors.IsRequestEntityTooLargeError(err)
 }
 
+// targetIsAbsent reports whether the error says that this very object does not exist. The API server also answers 404
+// while it does not serve the resource, for example when a CRD is being updated. Such an answer does not name the
+// object, or client-go marks it as unexpected, and the object may still be there.
+func targetIsAbsent(err error, name string) bool {
+	var status errors.APIStatus
+	if !errors.IsNotFound(err) || !stderrors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	return details != nil && details.Name == name && !errors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse)
+}
+
 // ManifestCheckpointController reconciles ManifestCaptureRequest objects
 //
 // ObjectKeeper is read via APIReader (direct API, no cache) after creation to get UID.
@@ -319,19 +331,21 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 		}
 	}
 
-	// The capture has failed for good and only the request does not say so yet. The objects may have changed since,
-	// and the cache may not have the failure yet.
-	if checkpoint, err := failedCheckpointOf(ctx, r.APIReader, mcr); err != nil {
+	// The capture is complete or has failed for good, and only the request does not say so yet. The objects may have
+	// changed since, and the cache may not have the outcome yet.
+	started, err := checkpointOf(ctx, r.APIReader, mcr)
+	if err != nil {
 		return ctrl.Result{}, err
-	} else if checkpoint != nil {
-		return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, checkpoint)
+	}
+	if started != nil && manifestCheckpointDoneOrFailed(started) {
+		return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, started)
 	}
 
 	// Collect all target objects (verbatim: each explicit spec.targets entry, stored raw).
-	// A NotFound here is always from a missing target object and is terminal (see below).
+	// A missing target object is terminal (see below).
 	objects, err := r.collectTargetObjects(ctx, mcr)
 	if err != nil {
-		// Two error classes are terminal here: (1) a genuinely absent target (NotFound) — Kubernetes is
+		// Two error classes are terminal here: (1) a genuinely absent target (targetIsAbsent) — Kubernetes is
 		// declarative, so if the source object does not exist the capture fails fast (Ready=False) and the
 		// user recreates the MCR once the object appears; and (2) a forbidden cluster-scoped target
 		// (terminalCaptureError from collectTargetObjects) — a namespaced MCR may only capture its own
@@ -342,12 +356,21 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 		// wedge the whole snapshot (ManifestCapturePending) and require a manual delete/recreate after every
 		// deploy. This mirrors the parent-graph planner, which soft-degrades source-list Forbidden and
 		// requeues instead of failing (see sourceListForbiddenError).
-		if !errors.IsNotFound(err) && !isTerminalCaptureError(err) {
+		if !isTerminalCaptureError(err) {
 			r.Logger.Info("Manifest capture collection failed with a transient error; requeueing without marking the request terminal",
 				"mcr", fmt.Sprintf("%s/%s", mcr.Namespace, mcr.Name), "error", err.Error())
 			return ctrl.Result{}, err
 		}
-		if ferr := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, fmt.Sprintf("Failed to collect objects: %v", err)); ferr != nil {
+		message := fmt.Sprintf("Failed to collect objects: %v", err)
+		if started != nil {
+			// An earlier attempt was interrupted. Its checkpoint will never be completed, and the snapshot learns
+			// about the failure only from it.
+			if err := r.failCheckpoint(ctx, started, message); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, started)
+		}
+		if ferr := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, message); ferr != nil {
 			if errors.IsNotFound(ferr) {
 				return ctrl.Result{}, nil
 			}
@@ -687,17 +710,22 @@ func (r *ManifestCheckpointController) finalizeMCRIfCheckpointHandedOff(
 }
 
 // nameFailedCheckpoint publishes the name of the failed checkpoint in a request that ended without it, as earlier
-// versions left it. Any other terminal request is not touched.
+// versions left it. They could also leave the checkpoint unfinished: it gets the failure of the request first. Any
+// other terminal request is not touched.
 func (r *ManifestCheckpointController) nameFailedCheckpoint(ctx context.Context, mcr *storagev1alpha1.ManifestCaptureRequest) (ctrl.Result, error) {
-	if mcr.Status.CheckpointName != "" ||
-		!meta.IsStatusConditionFalse(mcr.Status.Conditions, storagev1alpha1.ManifestCaptureRequestConditionTypeReady) {
+	failure := meta.FindStatusCondition(mcr.Status.Conditions, storagev1alpha1.ManifestCaptureRequestConditionTypeReady)
+	if mcr.Status.CheckpointName != "" || failure == nil || failure.Status != metav1.ConditionFalse {
 		return ctrl.Result{}, nil
 	}
-	checkpoint, err := failedCheckpointOf(ctx, r.Client, mcr)
-	if err != nil || checkpoint == nil {
+	checkpoint, err := checkpointOf(ctx, r.Client, mcr)
+	if err != nil || checkpoint == nil || manifestCheckpointReady(checkpoint) {
 		return ctrl.Result{}, err
 	}
-	// The snapshot reads the checkpoint from the same cache, so the name is published only once the hint is there.
+	// The snapshot reads the checkpoint from the same cache, so the name is published only once the failure and the
+	// hint are there.
+	if !manifestCheckpointDoneOrFailed(checkpoint) {
+		return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, r.failCheckpoint(ctx, checkpoint, failure.Message)
+	}
 	if added, err := r.addRecreateHint(ctx, checkpoint); err != nil || added {
 		return ctrl.Result{RequeueAfter: 500 * time.Millisecond}, err
 	}
@@ -705,36 +733,56 @@ func (r *ManifestCheckpointController) nameFailedCheckpoint(ctx context.Context,
 }
 
 const (
-	// recreateHint is added to the failure recorded by an earlier version, which does not tell what to do.
+	// recreateHint is added to a failure that does not tell what to do.
 	recreateHint = ". The capture is not repeated: delete the snapshot and create a new one"
 	// maxConditionMessage is the maxLength of the message of a condition in the CRDs.
 	maxConditionMessage = 32768
 )
 
-// addRecreateHint adds the hint to the message of the failed checkpoint, once, and reports whether it did. A message
-// that has no room for it is left as it is.
+// withRecreateHint adds the hint to the message, once. A message that has no room for it is left as it is.
+func withRecreateHint(message string) string {
+	if strings.HasSuffix(message, recreateHint) || len(message)+len(recreateHint) > maxConditionMessage {
+		return message
+	}
+	return message + recreateHint
+}
+
+// addRecreateHint adds the hint to the message of the failed checkpoint and reports whether it did.
 func (r *ManifestCheckpointController) addRecreateHint(ctx context.Context, checkpoint *storagev1alpha1.ManifestCheckpoint) (bool, error) {
 	ready := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady)
-	if strings.HasSuffix(ready.Message, recreateHint) || len(ready.Message)+len(recreateHint) > maxConditionMessage {
+	message := withRecreateHint(ready.Message)
+	if message == ready.Message {
 		return false, nil
 	}
-	ready.Message += recreateHint
+	ready.Message = message
 	if err := r.Status().Update(ctx, checkpoint); err != nil {
 		return false, fmt.Errorf("add the hint to the failed ManifestCheckpoint %s: %w", checkpoint.Name, err)
 	}
 	return true, nil
 }
 
-// failedCheckpointOf returns the checkpoint of the request if it has failed, and nil otherwise. The name is derived
-// from the uid of the request, so the checkpoint cannot belong to another one.
-func failedCheckpointOf(ctx context.Context, reader client.Reader, mcr *storagev1alpha1.ManifestCaptureRequest) (*storagev1alpha1.ManifestCheckpoint, error) {
+// failCheckpoint records a final failure in an unfinished checkpoint. The update is refused if the checkpoint has
+// changed since it was read, so an outcome recorded in the meantime is never overwritten.
+func (r *ManifestCheckpointController) failCheckpoint(ctx context.Context, checkpoint *storagev1alpha1.ManifestCheckpoint, message string) error {
+	setSingleCondition(&checkpoint.Status.Conditions, metav1.Condition{
+		Type:               storagev1alpha1.ManifestCheckpointConditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             storagev1alpha1.ManifestCheckpointConditionReasonFailed,
+		Message:            withRecreateHint(message),
+		LastTransitionTime: metav1.Now(),
+	})
+	if err := r.Status().Update(ctx, checkpoint); err != nil {
+		return fmt.Errorf("mark ManifestCheckpoint %s as failed: %w", checkpoint.Name, err)
+	}
+	return nil
+}
+
+// checkpointOf returns the checkpoint of the request, or nil if there is none. The name is derived from the uid of the
+// request, so the checkpoint cannot belong to another one.
+func checkpointOf(ctx context.Context, reader client.Reader, mcr *storagev1alpha1.ManifestCaptureRequest) (*storagev1alpha1.ManifestCheckpoint, error) {
 	checkpoint := &storagev1alpha1.ManifestCheckpoint{}
 	if err := reader.Get(ctx, client.ObjectKey{Name: namespacemanifest.GenerateManifestCheckpointNameFromUID(mcr.UID)}, checkpoint); err != nil {
 		return nil, client.IgnoreNotFound(err)
-	}
-	if ready := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady); ready == nil ||
-		ready.Status != metav1.ConditionFalse || ready.Reason != storagev1alpha1.ManifestCheckpointConditionReasonFailed {
-		return nil, nil
 	}
 	return checkpoint, nil
 }
@@ -749,8 +797,8 @@ func holdsFailureOfLiveSnapshot(ctx context.Context, reader client.Reader, mcr *
 	if mcr.Status.CheckpointName != "" {
 		return true, nil
 	}
-	checkpoint, err := failedCheckpointOf(ctx, reader, mcr)
-	return checkpoint != nil, err
+	checkpoint, err := checkpointOf(ctx, reader, mcr)
+	return checkpoint != nil && !manifestCheckpointReady(checkpoint), err
 }
 
 // deleteUnchanged deletes the request unless it has changed since it was read.
@@ -797,6 +845,10 @@ func manifestCheckpointDoneOrFailed(cp *storagev1alpha1.ManifestCheckpoint) bool
 	}
 	return ready.Status == metav1.ConditionTrue ||
 		(ready.Status == metav1.ConditionFalse && ready.Reason == storagev1alpha1.ManifestCheckpointConditionReasonFailed)
+}
+
+func manifestCheckpointReady(cp *storagev1alpha1.ManifestCheckpoint) bool {
+	return meta.IsStatusConditionTrue(cp.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady)
 }
 
 func manifestCheckpointOwnedBySnapshotContent(checkpoint *storagev1alpha1.ManifestCheckpoint) bool {
@@ -894,11 +946,11 @@ func (r *ManifestCheckpointController) collectTargetObjects(ctx context.Context,
 		}
 
 		if err := r.Get(ctx, key, obj); err != nil {
-			// Preserve original error for IsNotFound check in caller
-			// errors.IsNotFound works with wrapped errors (fmt.Errorf with %w preserves error type via errors.Unwrap)
-			// NotFound → Ready=False immediately (terminal state)
-			// To retry, user must delete and recreate MCR
-			return nil, fmt.Errorf("failed to get %s %s: %w", target.Kind, key.String(), err)
+			err = fmt.Errorf("failed to get %s %s: %w", target.Kind, key.String(), err)
+			if targetIsAbsent(err, target.Name) {
+				return nil, &terminalCaptureError{err: err}
+			}
+			return nil, err
 		}
 
 		addObject(obj)
