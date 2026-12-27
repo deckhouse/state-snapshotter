@@ -1534,7 +1534,7 @@ var _ = Describe("Ready Condition Semantics", func() {
 		k8sClient = fake.NewClientBuilder().
 			WithScheme(scheme).
 			WithRESTMapper(testRESTMapper()).
-			WithStatusSubresource(&storagev1alpha1.ManifestCaptureRequest{}).
+			WithStatusSubresource(&storagev1alpha1.ManifestCaptureRequest{}, &storagev1alpha1.ManifestCheckpoint{}).
 			Build()
 		testLogger = logger.NewNop()
 

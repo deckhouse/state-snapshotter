@@ -362,21 +362,19 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 			return ctrl.Result{}, err
 		}
 		message := fmt.Sprintf("Failed to collect objects: %v", err)
-		if started != nil {
-			// An earlier attempt was interrupted. Its checkpoint will never be completed, and the snapshot learns
-			// about the failure only from it.
+		// The snapshot learns about the failure only from the checkpoint, so there must be one even if the capture has
+		// failed before it was created. The checkpoint of an interrupted attempt will never be completed.
+		if started == nil {
+			if started, _, err = r.ensureCheckpoint(ctx, mcr, namespacemanifest.GenerateManifestCheckpointNameFromUID(mcr.UID)); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if !manifestCheckpointDoneOrFailed(started) {
 			if err := r.failCheckpoint(ctx, started, message); err != nil {
 				return ctrl.Result{}, err
 			}
-			return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, started)
 		}
-		if ferr := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, message); ferr != nil {
-			if errors.IsNotFound(ferr) {
-				return ctrl.Result{}, nil
-			}
-			return ctrl.Result{}, ferr
-		}
-		return ctrl.Result{}, nil
+		return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, started)
 	}
 
 	// Handle empty objects list
@@ -406,179 +404,32 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 			"targets", len(mcr.Spec.Targets))
 	}
 
-	controllerTrue := func() *bool { b := true; return &b }()
-
-	// Unified request lifecycle (INV-EXECUTION-OK / INV-HANDOFF): every MCR creates its execution
-	// ObjectKeeper first and the ManifestCheckpoint is initially owned by that ObjectKeeper. Ownership
-	// handoff to SnapshotContent happens later and ONLY in SnapshotContentController
-	// (validateCommonContentManifestCheckpoint -> ensureManifestCheckpointOwnedByContent). The request
-	// executor never creates artifacts owned by SnapshotContent and never depends on SnapshotContent
-	// existing. Execution ObjectKeeper names are UID-aware so stale keepers from a deleted MCR cannot
-	// block a recreated request with the same namespace/name.
-	retainerName := namespacemanifest.ManifestCaptureRequestObjectKeeperName(mcr.UID)
-	r.Logger.Info("Step 1: Creating ObjectKeeper for MCR", "objectKeeper", retainerName, "mcr", fmt.Sprintf("%s/%s", mcr.Namespace, mcr.Name))
-	r.updateProcessingMessage(ctx, mcr, "Creating ObjectKeeper...")
-
-	objectKeeper := &deckhousev1alpha1.ObjectKeeper{}
-	err = r.Get(ctx, client.ObjectKey{Name: retainerName}, objectKeeper)
-	switch {
-	case errors.IsNotFound(err):
-		objectKeeper = &deckhousev1alpha1.ObjectKeeper{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: controllercommon.DeckhouseAPIVersion,
-				Kind:       controllercommon.KindObjectKeeper,
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: retainerName,
-			},
-			Spec: deckhousev1alpha1.ObjectKeeperSpec{
-				Mode: "FollowObject",
-				FollowObjectRef: &deckhousev1alpha1.FollowObjectRef{
-					APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
-					Kind:       "ManifestCaptureRequest",
-					Namespace:  mcr.Namespace,
-					Name:       mcr.Name,
-					UID:        string(mcr.UID),
-				},
-			},
-		}
-		if err := r.Create(ctx, objectKeeper); err != nil {
-			r.Logger.Error("Failed to create ObjectKeeper", logger.Err(err), slog.String("name", retainerName))
-			if err := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, fmt.Sprintf("Failed to create ObjectKeeper: %v", err)); err != nil {
-				if errors.IsNotFound(err) {
-					return ctrl.Result{}, nil
-				}
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, err
-		}
-		r.Logger.Info("Created ObjectKeeper", "name", retainerName)
-		if err := r.APIReader.Get(ctx, client.ObjectKey{Name: retainerName}, objectKeeper); err != nil {
-			return ctrl.Result{RequeueAfter: 200 * time.Millisecond}, nil
-		}
-		r.Logger.Info("✅ Step 1 complete: Created ObjectKeeper",
-			"objectKeeper", retainerName,
-			"uid", objectKeeper.UID,
-			"checkpoint", checkpointName,
-			"mcr", fmt.Sprintf("%s/%s", mcr.Namespace, mcr.Name))
-	case err != nil:
-		return ctrl.Result{}, fmt.Errorf("failed to get ObjectKeeper: %w", err)
-	default:
-		if objectKeeper.Spec.FollowObjectRef == nil {
-			return ctrl.Result{}, fmt.Errorf("ObjectKeeper %s has no FollowObjectRef", retainerName)
-		}
-		if objectKeeper.Spec.FollowObjectRef.UID != string(mcr.UID) {
-			return ctrl.Result{}, fmt.Errorf("ObjectKeeper %s belongs to another MCR (UID mismatch: expected %s, got %s)",
-				retainerName, string(mcr.UID), objectKeeper.Spec.FollowObjectRef.UID)
-		}
-		r.Logger.Info("ObjectKeeper already exists, using existing", "objectKeeper", retainerName, "uid", objectKeeper.UID)
+	r.updateProcessingMessage(ctx, mcr, "Creating checkpoint...")
+	checkpoint, created, err := r.ensureCheckpoint(ctx, mcr, checkpointName)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
-	mcpOwnerRefs := []metav1.OwnerReference{{
-		APIVersion: controllercommon.DeckhouseAPIVersion,
-		Kind:       controllercommon.KindObjectKeeper,
-		Name:       retainerName,
-		UID:        objectKeeper.UID,
-		Controller: controllerTrue,
-	}}
-
-	// If checkpoint already exists, only short-circuit to the SnapshotContent-handoff path when the
-	// checkpoint is genuinely done (Ready=True) or terminally failed. If it exists but chunk creation
-	// is still incomplete (e.g. a prior reconcile requeued mid-creation on a transient error), fall
-	// through so the r.Create→AlreadyExists resume path below re-enters createChunks idempotently.
-	var existingCheckpoint storagev1alpha1.ManifestCheckpoint
-	if err := r.Get(ctx, client.ObjectKey{Name: checkpointName}, &existingCheckpoint); err == nil {
-		if manifestCheckpointDoneOrFailed(&existingCheckpoint) {
-			r.Logger.Info("Checkpoint already exists, checking SnapshotContent handoff before MCR completion",
-				"checkpoint", checkpointName)
-			mcr.Status.CheckpointName = checkpointName
-			return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, &existingCheckpoint)
-		}
-		r.Logger.Info("Checkpoint exists but chunk creation is incomplete; resuming",
-			"checkpoint", checkpointName)
-		// fall through: r.Create below returns AlreadyExists and resumes createChunks
+	// Another attempt has completed the checkpoint, or has recorded a final failure in it, since this one has started.
+	if manifestCheckpointDoneOrFailed(checkpoint) {
+		return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, checkpoint)
 	}
-
-	// Create ManifestCheckpoint owned by the execution ObjectKeeper. Handoff to SnapshotContent is done
-	// later by SnapshotContentController, never here.
-	checkpoint := &storagev1alpha1.ManifestCheckpoint{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
-			Kind:       "ManifestCheckpoint",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: checkpointName,
-			Labels: map[string]string{
-				labelKeySourceRequest:          mcr.Name,
-				labelKeySourceRequestNamespace: mcr.Namespace,
-			},
-			OwnerReferences: mcpOwnerRefs,
-		},
-		Spec:   storagev1alpha1.ManifestCheckpointSpec{},
-		Status: storagev1alpha1.ManifestCheckpointStatus{},
-	}
-
-	if err := r.Create(ctx, checkpoint); err != nil {
-		if !errors.IsAlreadyExists(err) {
-			r.Logger.Error("Failed to create ManifestCheckpoint", logger.Err(err), slog.Any("checkpoint", checkpointName), slog.Any("ownerRefs", mcpOwnerRefs))
-			if err := r.finalizeMCR(ctx, mcr, metav1.ConditionFalse, storagev1alpha1.ManifestCaptureRequestConditionReasonFailed, fmt.Sprintf("Failed to create checkpoint: %v", err)); err != nil {
-				if errors.IsNotFound(err) {
-					return ctrl.Result{}, nil
-				}
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, err
+	if ready := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady); ready == nil ||
+		ready.Reason != storagev1alpha1.ManifestCheckpointConditionReasonProcessing {
+		message := "Resuming checkpoint creation, creating chunks..."
+		if created {
+			message = "Checkpoint created, creating chunks..."
 		}
-		// Checkpoint already exists, get it
-		if err := r.Get(ctx, client.ObjectKey{Name: checkpointName}, checkpoint); err != nil {
-			r.Logger.Error("Failed to get existing checkpoint", logger.Err(err), slog.String("checkpoint", checkpointName))
-			return ctrl.Result{}, err
-		}
-		r.Logger.Info("Checkpoint already exists, using existing",
-			"checkpoint", checkpointName,
-			"uid", checkpoint.UID,
-			"ownerRefs", checkpoint.OwnerReferences)
-		// Checkpoint already exists - check if it's still Processing
-		readyCondition := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady)
-		if readyCondition == nil || readyCondition.Reason != storagev1alpha1.ManifestCheckpointConditionReasonProcessing {
-			// Not Processing - set Processing condition
-			now := metav1.Now()
-			setSingleCondition(&checkpoint.Status.Conditions, metav1.Condition{
-				Type:               storagev1alpha1.ManifestCheckpointConditionTypeReady,
-				Status:             metav1.ConditionFalse,
-				Reason:             storagev1alpha1.ManifestCheckpointConditionReasonProcessing,
-				Message:            "Resuming checkpoint creation, creating chunks...",
-				LastTransitionTime: now,
-			})
-			if err := r.Status().Update(ctx, checkpoint); err != nil {
-				r.Logger.Error("Failed to set Processing condition on existing checkpoint", logger.Err(err), slog.String("checkpoint", checkpointName))
-				// Non-critical error, continue processing
-			}
-		}
-	} else {
-		// Log ownerRef details for debugging
-		ownerRefDetails := make([]string, 0, len(checkpoint.OwnerReferences))
-		for _, ref := range checkpoint.OwnerReferences {
-			ownerRefDetails = append(ownerRefDetails, fmt.Sprintf("%s/%s/%s (UID: %s)", ref.APIVersion, ref.Kind, ref.Name, ref.UID))
-		}
-		r.Logger.Info("✅ Step 2 complete: Created ManifestCheckpoint",
-			"checkpoint", checkpointName,
-			"uid", checkpoint.UID,
-			"ownerRefs", ownerRefDetails)
-		// Set Processing condition on checkpoint immediately after creation
-		now := metav1.Now()
 		setSingleCondition(&checkpoint.Status.Conditions, metav1.Condition{
 			Type:               storagev1alpha1.ManifestCheckpointConditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             storagev1alpha1.ManifestCheckpointConditionReasonProcessing,
-			Message:            "Checkpoint created, creating chunks...",
-			LastTransitionTime: now,
+			Message:            message,
+			LastTransitionTime: metav1.Now(),
 		})
 		if err := r.Status().Update(ctx, checkpoint); err != nil {
 			r.Logger.Error("Failed to set Processing condition on checkpoint", logger.Err(err), slog.String("checkpoint", checkpointName))
 			// Non-critical error, continue processing
 		}
-		// Update Processing message to show progress
-		r.updateProcessingMessage(ctx, mcr, fmt.Sprintf("Created checkpoint %s, collecting objects...", checkpointName))
 	}
 
 	// NOW create chunks (checkpoint exists, so ownerRef will work)
@@ -666,6 +517,97 @@ func (r *ManifestCheckpointController) processCaptureRequest(ctx context.Context
 	return r.finalizeMCRIfCheckpointHandedOff(ctx, mcr, checkpoint)
 }
 
+// ensureCheckpoint returns the checkpoint of the request and reports whether it has just created it. An existing one is
+// read past the cache, which may not have its outcome yet.
+//
+// Every request creates its execution ObjectKeeper first, and the checkpoint is owned by that ObjectKeeper until
+// SnapshotContentController hands it over to SnapshotContent (ensureManifestCheckpointOwnedByContent). The request
+// executor never creates artifacts owned by SnapshotContent and never depends on SnapshotContent existing.
+//
+// An error never ends the request: without a checkpoint the snapshot would not learn about it.
+func (r *ManifestCheckpointController) ensureCheckpoint(ctx context.Context, mcr *storagev1alpha1.ManifestCaptureRequest, name string) (*storagev1alpha1.ManifestCheckpoint, bool, error) {
+	keeper, err := r.ensureObjectKeeper(ctx, mcr)
+	if err != nil {
+		return nil, false, err
+	}
+	controllerTrue := true
+	checkpoint := &storagev1alpha1.ManifestCheckpoint{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
+			Kind:       "ManifestCheckpoint",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name,
+			Labels: map[string]string{
+				labelKeySourceRequest:          mcr.Name,
+				labelKeySourceRequestNamespace: mcr.Namespace,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: controllercommon.DeckhouseAPIVersion,
+				Kind:       controllercommon.KindObjectKeeper,
+				Name:       keeper.Name,
+				UID:        keeper.UID,
+				Controller: &controllerTrue,
+			}},
+		},
+	}
+	err = r.Create(ctx, checkpoint)
+	switch {
+	case err == nil:
+		r.Logger.Info("Created ManifestCheckpoint", "checkpoint", name, "uid", checkpoint.UID, "objectKeeper", keeper.Name)
+		return checkpoint, true, nil
+	case !errors.IsAlreadyExists(err):
+		return nil, false, fmt.Errorf("create ManifestCheckpoint %s: %w", name, err)
+	}
+	checkpoint = &storagev1alpha1.ManifestCheckpoint{}
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: name}, checkpoint); err != nil {
+		return nil, false, fmt.Errorf("get the existing ManifestCheckpoint %s: %w", name, err)
+	}
+	return checkpoint, false, nil
+}
+
+// ensureObjectKeeper returns the execution ObjectKeeper of the request. Its name is derived from the uid of the request,
+// so a stale keeper of a deleted request cannot block a recreated one with the same namespace and name.
+func (r *ManifestCheckpointController) ensureObjectKeeper(ctx context.Context, mcr *storagev1alpha1.ManifestCaptureRequest) (*deckhousev1alpha1.ObjectKeeper, error) {
+	name := namespacemanifest.ManifestCaptureRequestObjectKeeperName(mcr.UID)
+	keeper := &deckhousev1alpha1.ObjectKeeper{}
+	err := r.Get(ctx, client.ObjectKey{Name: name}, keeper)
+	if errors.IsNotFound(err) {
+		err = r.Create(ctx, &deckhousev1alpha1.ObjectKeeper{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: controllercommon.DeckhouseAPIVersion,
+				Kind:       controllercommon.KindObjectKeeper,
+			},
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: deckhousev1alpha1.ObjectKeeperSpec{
+				Mode: "FollowObject",
+				FollowObjectRef: &deckhousev1alpha1.FollowObjectRef{
+					APIVersion: "state-snapshotter.deckhouse.io/v1alpha1",
+					Kind:       "ManifestCaptureRequest",
+					Namespace:  mcr.Namespace,
+					Name:       mcr.Name,
+					UID:        string(mcr.UID),
+				},
+			},
+		})
+		if err != nil && !errors.IsAlreadyExists(err) {
+			return nil, fmt.Errorf("create ObjectKeeper %s: %w", name, err)
+		}
+		err = r.APIReader.Get(ctx, client.ObjectKey{Name: name}, keeper)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get ObjectKeeper %s: %w", name, err)
+	}
+	if keeper.Spec.FollowObjectRef == nil {
+		return nil, fmt.Errorf("ObjectKeeper %s has no FollowObjectRef", name)
+	}
+	if keeper.Spec.FollowObjectRef.UID != string(mcr.UID) {
+		return nil, fmt.Errorf("ObjectKeeper %s belongs to another MCR (UID mismatch: expected %s, got %s)",
+			name, string(mcr.UID), keeper.Spec.FollowObjectRef.UID)
+	}
+	return keeper, nil
+}
+
 func (r *ManifestCheckpointController) finalizeMCRIfCheckpointHandedOff(
 	ctx context.Context,
 	mcr *storagev1alpha1.ManifestCaptureRequest,
@@ -710,16 +652,27 @@ func (r *ManifestCheckpointController) finalizeMCRIfCheckpointHandedOff(
 }
 
 // nameFailedCheckpoint publishes the name of the failed checkpoint in a request that ended without it, as earlier
-// versions left it. They could also leave the checkpoint unfinished: it gets the failure of the request first. Any
-// other terminal request is not touched.
+// versions left it. They could also leave the checkpoint unfinished or not create it at all: it gets the failure of the
+// request first. Any other terminal request is not touched.
 func (r *ManifestCheckpointController) nameFailedCheckpoint(ctx context.Context, mcr *storagev1alpha1.ManifestCaptureRequest) (ctrl.Result, error) {
 	failure := meta.FindStatusCondition(mcr.Status.Conditions, storagev1alpha1.ManifestCaptureRequestConditionTypeReady)
 	if mcr.Status.CheckpointName != "" || failure == nil || failure.Status != metav1.ConditionFalse {
 		return ctrl.Result{}, nil
 	}
 	checkpoint, err := checkpointOf(ctx, r.Client, mcr)
-	if err != nil || checkpoint == nil || manifestCheckpointReady(checkpoint) {
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if checkpoint == nil {
+		if metav1.GetControllerOf(mcr) == nil || !mcr.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil // no snapshot waits for it
+		}
+		if checkpoint, _, err = r.ensureCheckpoint(ctx, mcr, namespacemanifest.GenerateManifestCheckpointNameFromUID(mcr.UID)); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if manifestCheckpointReady(checkpoint) {
+		return ctrl.Result{}, nil
 	}
 	// The snapshot reads the checkpoint from the same cache, so the name is published only once the failure and the
 	// hint are there.
@@ -739,8 +692,8 @@ const (
 	maxConditionMessage = 32768
 )
 
-// withRecreateHint adds the hint to the message, once. A message that has no room for it is left as it is.
-func withRecreateHint(message string) string {
+// WithRecreateHint adds the hint to the message, once. A message that has no room for it is left as it is.
+func WithRecreateHint(message string) string {
 	if strings.HasSuffix(message, recreateHint) || len(message)+len(recreateHint) > maxConditionMessage {
 		return message
 	}
@@ -750,7 +703,7 @@ func withRecreateHint(message string) string {
 // addRecreateHint adds the hint to the message of the failed checkpoint and reports whether it did.
 func (r *ManifestCheckpointController) addRecreateHint(ctx context.Context, checkpoint *storagev1alpha1.ManifestCheckpoint) (bool, error) {
 	ready := meta.FindStatusCondition(checkpoint.Status.Conditions, storagev1alpha1.ManifestCheckpointConditionTypeReady)
-	message := withRecreateHint(ready.Message)
+	message := WithRecreateHint(ready.Message)
 	if message == ready.Message {
 		return false, nil
 	}
@@ -768,7 +721,7 @@ func (r *ManifestCheckpointController) failCheckpoint(ctx context.Context, check
 		Type:               storagev1alpha1.ManifestCheckpointConditionTypeReady,
 		Status:             metav1.ConditionFalse,
 		Reason:             storagev1alpha1.ManifestCheckpointConditionReasonFailed,
-		Message:            withRecreateHint(message),
+		Message:            WithRecreateHint(message),
 		LastTransitionTime: metav1.Now(),
 	})
 	if err := r.Status().Update(ctx, checkpoint); err != nil {
@@ -788,7 +741,7 @@ func checkpointOf(ctx context.Context, reader client.Reader, mcr *storagev1alpha
 }
 
 // holdsFailureOfLiveSnapshot reports whether the request is all that keeps the reason of a failed capture for its
-// snapshot. Requests of earlier versions do not name the checkpoint until they are reconciled.
+// snapshot. Requests of earlier versions do not name the checkpoint, and may have none, until they are reconciled.
 func holdsFailureOfLiveSnapshot(ctx context.Context, reader client.Reader, mcr *storagev1alpha1.ManifestCaptureRequest) (bool, error) {
 	if metav1.GetControllerOf(mcr) == nil ||
 		!meta.IsStatusConditionFalse(mcr.Status.Conditions, storagev1alpha1.ManifestCaptureRequestConditionTypeReady) {
@@ -798,7 +751,7 @@ func holdsFailureOfLiveSnapshot(ctx context.Context, reader client.Reader, mcr *
 		return true, nil
 	}
 	checkpoint, err := checkpointOf(ctx, reader, mcr)
-	return checkpoint != nil && !manifestCheckpointReady(checkpoint), err
+	return err == nil && (checkpoint == nil || !manifestCheckpointReady(checkpoint)), err
 }
 
 // deleteUnchanged deletes the request unless it has changed since it was read.

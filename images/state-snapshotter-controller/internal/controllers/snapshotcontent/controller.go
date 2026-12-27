@@ -46,6 +46,7 @@ import (
 
 	storagev1alpha1 "github.com/deckhouse/state-snapshotter/api/storage/v1alpha1"
 	ssv1alpha1 "github.com/deckhouse/state-snapshotter/api/v1alpha1"
+	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/controllers/manifestcapture"
 	controllercommon "github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/controllers/snaphelpers"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/internal/usecase"
 	"github.com/deckhouse/state-snapshotter/images/state-snapshotter-controller/pkg/config"
@@ -1113,6 +1114,46 @@ var terminalDataFailureReasons = map[string]struct{}{
 	snapshot.ReasonArtifactMissing:          {},
 }
 
+// neverRepeatsCaptureRequest reports whether snapshots of this kind are known not to create a deleted
+// ManifestCaptureRequest again: the namespace Snapshot and the VolumeSnapshot, planned by storage-foundation.
+func neverRepeatsCaptureRequest(gvk schema.GroupVersionKind) bool {
+	return gvk == storagev1alpha1.SchemeGroupVersion.WithKind("Snapshot") ||
+		gvk == schema.FromAPIVersionAndKind(snapshot.CSISnapshotAPIVersion, snapshot.KindVolumeSnapshot)
+}
+
+// captureRequestLost returns a failure message if the ManifestCaptureRequest of a snapshot was deleted before its
+// checkpoint was published, and "" otherwise. Earlier versions deleted a failed request by TTL together with the reason
+// of the failure. The name of the request is published after the request is created, and with the name published the
+// controllers of these two kinds never create it again, so nothing would end the wait. A controller of another kind may
+// do that, and a failure in between could not be taken back: the parent latches childrenSettled on it.
+//
+// The absence is confirmed past the cache. The content is read after the request: a request deleted because its
+// checkpoint was handed over leaves the name of that checkpoint there.
+func (r *SnapshotContentController) captureRequestLost(ctx context.Context, obj, owner *unstructured.Unstructured) (string, error) {
+	if owner == nil || !neverRepeatsCaptureRequest(owner.GroupVersionKind()) ||
+		!owner.GetDeletionTimestamp().IsZero() || usecase.IsUnstructuredImportMode(owner) {
+		return "", nil
+	}
+	name := ownerDomainCaptureStateString(owner, "manifestCaptureRequestName")
+	if name == "" {
+		return "", nil
+	}
+	key := client.ObjectKey{Namespace: owner.GetNamespace(), Name: name}
+	for _, reader := range []client.Reader{r.Client, r.APIReader} {
+		if err := reader.Get(ctx, key, &ssv1alpha1.ManifestCaptureRequest{}); !errors.IsNotFound(err) {
+			return "", err
+		}
+	}
+	content := &storagev1alpha1.SnapshotContent{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(obj), content); err != nil {
+		return "", client.IgnoreNotFound(err)
+	}
+	if content.Status.ManifestCheckpointName != "" {
+		return "", nil
+	}
+	return manifestcapture.WithRecreateHint(fmt.Sprintf("ManifestCaptureRequest %s was deleted before its manifests were stored", key)), nil
+}
+
 // manifestPendingMessage tells the two waits apart while ManifestsReady is pending with the single reason
 // ManifestCapturePending (no new reason is introduced: the reason set is a contract, the message is not).
 //
@@ -1154,6 +1195,16 @@ func (r *SnapshotContentController) fillOwnLegs(ctx context.Context, obj, owner 
 	}
 	if mcpName == "" {
 		plan.manifestsReady = metav1.ConditionFalse
+		lost, err := r.captureRequestLost(ctx, obj, owner)
+		if err != nil {
+			return err
+		}
+		if lost != "" {
+			plan.manifestsFailed = true
+			plan.manifestsReason = snapshot.ReasonManifestCheckpointFailed
+			plan.manifestsMessage = lost
+			return nil
+		}
 		plan.manifestsReason = snapshot.ReasonManifestCapturePending
 		plan.manifestsMessage = r.manifestPendingMessage(owner)
 		return nil
