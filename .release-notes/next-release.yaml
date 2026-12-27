@@ -5,30 +5,12 @@ summary: ""
 highlights: []
 
 # Optional sections — delete rather than leave empty.
-new_features:
-  - "Users with the `Editor` access level and the namespace `manager` role can now restore from a `Snapshot` if they can read every object in it. Otherwise the request fails with `403` and lists the kinds that cannot be read, without object names. Previously restoring required the `Admin` access level or the `admin` role."
-  - "The API for reading a `Snapshot` for restore can now return only the objects the caller can read: add `unreadable=omit` to the request. The response tells whether it is complete and lists the omitted kinds."
-improvements:
-  - "A snapshot can now hold a larger object with data that does not compress, such as a Secret with an archive: up to about 760 KiB of such data instead of 570 KiB."
-  - "A snapshot of a namespace with many objects takes far less CPU time of the controller: about 6 seconds instead of more than 2 minutes for 3200 objects in our measurement."
-fixes:
-  - "A snapshot of a namespace with an object too large to be stored now fails with the `ManifestCheckpointFailed` reason. The condition message and a Snapshot event name the object, its size and the limit. Previously the snapshot stayed in `ManifestCapturePending` without an explanation."
-  - "Snapshots that were stuck in `ManifestCapturePending` because of such an object now also fail with the `ManifestCheckpointFailed` reason. Their message may not name the object, but it tells to delete the snapshot and create a new one."
-  - "A snapshot no longer fails because many small objects together slightly exceed the size of one storage chunk."
-  - "Uploading a manifest that is too large to be stored is now rejected with `413` and leaves nothing behind. Previously the request failed with `500` and could leave a part of the manifests."
-  - "Uploading manifests to the `SnapshotContent` of a snapshot in `Capture` mode is now rejected with `409`. Previously the request succeeded and left an unused `ManifestCheckpoint`."
-  - "Uploading manifests to an imported snapshot node that already has other manifests is now rejected with `409`. Previously the request succeeded, but the stored manifests did not change. A retry with the same manifests still succeeds."
-  - "A snapshot whose capture was interrupted while its manifests were being stored, for example by a restart of the controller or a module upgrade, is now completed if the objects have not changed since. Previously it stayed in `ManifestCapturePending`. This also applies to snapshots that were stuck before the upgrade. If an object that is already stored has changed, or an object of the snapshot has been deleted, the snapshot fails with the `ManifestCheckpointFailed` reason, and the message tells to create a new one."
-  - "A snapshot whose object was deleted at the very start of the capture now fails with the `ManifestCheckpointFailed` reason. The condition message and a Snapshot event name the object and tell to create a new snapshot. Previously the snapshot stayed in `ManifestCapturePending` without an explanation."
-  - "Snapshots that got stuck in `ManifestCapturePending` this way before the upgrade now also fail with the `ManifestCheckpointFailed` reason. If more than about 10 minutes have passed since the capture failed, the object is no longer known, and the message only tells to delete the snapshot and create a new one. This does not apply to snapshots of other modules that are neither `Snapshot` nor `VolumeSnapshot`: if one of them, or a `Snapshot` that includes it, stays in `ManifestCapturePending` after the upgrade, delete the affected snapshot, or the `Snapshot` that includes it, and create a new one."
-  - "A temporary error of the Kubernetes API at the start of a capture no longer ends it: the capture is retried. Previously the snapshot could stay in `ManifestCapturePending`."
-security:
-  - "Reading a `Snapshot` for restore no longer shows objects the caller cannot read directly. The check is skipped only for a caller who may download the manifests of the same snapshot, for example with the `Admin` access level, the `admin` role or the backup agent role."
-  - "Uploading cluster-scoped objects, such as `ClusterRoleBinding`, to an imported snapshot is now rejected with `400`, even if the object sets `metadata.namespace`. One `Namespace` in the root `Snapshot` node is still accepted. Such objects in archives uploaded earlier are left out of the manifests prepared for restore, with a warning in the controller log. The same applies to an object of an archive that has an `items` list, and to an object of a captured snapshot whose `items` contain a cluster-scoped object."
+# new_features: []
+# improvements: []
+# fixes: []
+# security: []
 # breaking: []
-upgrade_notes:
-  - "If a ServiceAccount is bound only to the `restore_snapshots` role, without `download_snapshots`, reading a `Snapshot` for restore now fails with `403` when the snapshot contains objects the ServiceAccount cannot read. Bind the `download_snapshots` role as well, or grant the right to read these kinds."
-  - "Reading manifests prepared for restore from an imported snapshot now fails with `409` if the cluster does not serve the kind of an object in it. Snapshots captured in the same cluster are not affected. For a caller without the right to download manifests, reading any snapshot with such an object fails with `403`. Install the module or the CRD that provides the kind and repeat the request."
+# upgrade_notes: []
 # known_issues: []
 # docs: []
 # dependencies:
